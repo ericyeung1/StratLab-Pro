@@ -1,0 +1,49 @@
+strategy_id: soxl_stoch_macd_v1
+name: SOXL Stoch RSI + MACD Swing
+thesis: >-
+  Capture 3-15 day momentum reversals in leveraged semiconductor ETFs when Stoch RSI exits
+  oversold territory with EMA-9 confirmation and MACD histogram inflection.
+direction: long
+universe:
+  - SOXL
+  - SOXS
+  - QQQ
+timeframe: 1d
+data_start: "2018-01-01"
+data_end: "2026-12-01"
+
+entry:
+  require_all:
+    - stoch_k_crosses_above: 20
+    - close_above_ema: 9
+    - macd_histogram_turns_positive: true
+
+exit:
+  any_of:
+    - stoch_k_above: 90
+      require_min_profit_pct: 10
+    - macd_histogram_turns_negative: true
+    - time_stop_days: 15
+
+risk:
+  position_sizing: fixed_dollar_risk
+  risk_per_trade: 50
+  max_position_pct_equity: 20
+  max_open_positions: 1
+  stop_loss_pct: 15
+  daily_loss_limit_pct: 2
+
+costs:
+  commission_per_share: 0.005
+  slippage_bps: 5
+
+validation:
+  walk_forward:
+    train_window: 730d
+    test_window: 180d
+    step: 90d
+    mode: rolling
+    purge_bars: 3
+    embargo_bars: 2
+  holdout:
+    last_pct: 20

@@ -1,0 +1,6 @@
+{
+  "name": "ApexSwing Lab",
+  "description": "Private, local-first Swing Trading Strategy Lab for historical market research, YAML strategy versioning, event-driven backtesting, parameter heatmaps, walk-forward validation, risk simulation, trade journaling, and multi-provider AI research assistance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

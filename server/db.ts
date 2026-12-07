@@ -1,0 +1,793 @@
+import Database from 'better-sqlite3';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { runBacktest } from '../src/quant/backtester';
+import { validateOHLCVBars } from '../src/quant/indicators';
+import { generateHistoricalBars } from '../src/quant/marketDataGenerator';
+import { EXAMPLE_STRATEGY_YAMLS, parseAndValidateStrategy } from '../src/quant/strategySchema';
+import type { AdjustmentType, OHLCVBar, Timeframe } from '../src/quant/types';
+
+const DATA_DIR = path.resolve(process.cwd(), process.env.DATA_DIR || 'data');
+if (!fs.existsSync(DATA_DIR)) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+const DB_PATH = path.join(DATA_DIR, 'swing_lab.db');
+export const db = new Database(DB_PATH);
+db.pragma('journal_mode = WAL');
+db.pragma('foreign_keys = ON');
+db.pragma('busy_timeout = 5000');
+
+export function initializeSchema(): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      password_salt TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'admin',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
+
+    CREATE TABLE IF NOT EXISTS settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      default_initial_capital REAL NOT NULL DEFAULT 25000,
+      default_commission_per_share REAL NOT NULL DEFAULT 0.005,
+      default_slippage_bps REAL NOT NULL DEFAULT 5,
+      default_risk_per_trade_pct REAL NOT NULL DEFAULT 1.0,
+      timezone TEXT NOT NULL DEFAULT 'America/New_York',
+      data_dir TEXT NOT NULL DEFAULT './data',
+      backup_dir TEXT NOT NULL DEFAULT './data/backups',
+      live_trading_enabled INTEGER NOT NULL DEFAULT 0,
+      single_user_mode INTEGER NOT NULL DEFAULT 1,
+      approval_criteria_json TEXT NOT NULL DEFAULT '{"minTrades":20,"minOosExpectancyR":0.05,"maxDrawdownPct":25,"minProfitFactor":1.15,"minSharpe":0.5}',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS symbols (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      asset_class TEXT NOT NULL DEFAULT 'ETF',
+      exchange TEXT NOT NULL DEFAULT 'US',
+      leverage_factor REAL NOT NULL DEFAULT 1,
+      default_timeframe TEXT NOT NULL DEFAULT '1d',
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS datasets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL,
+      timeframe TEXT NOT NULL DEFAULT '1d',
+      adjustment TEXT NOT NULL DEFAULT 'forward',
+      provider TEXT NOT NULL DEFAULT 'MoomooProvider (Cached)',
+      start_date TEXT,
+      end_date TEXT,
+      bar_count INTEGER NOT NULL DEFAULT 0,
+      missing_bars INTEGER NOT NULL DEFAULT 0,
+      duplicate_bars INTEGER NOT NULL DEFAULT 0,
+      warnings_json TEXT NOT NULL DEFAULT '[]',
+      last_updated TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(symbol, timeframe, adjustment)
+    );
+    CREATE INDEX IF NOT EXISTS idx_datasets_symbol ON datasets(symbol, timeframe);
+
+    CREATE TABLE IF NOT EXISTS price_bars (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL,
+      timeframe TEXT NOT NULL DEFAULT '1d',
+      adjustment TEXT NOT NULL DEFAULT 'forward',
+      timestamp TEXT NOT NULL,
+      open REAL NOT NULL,
+      high REAL NOT NULL,
+      low REAL NOT NULL,
+      close REAL NOT NULL,
+      volume INTEGER NOT NULL,
+      UNIQUE(symbol, timeframe, adjustment, timestamp)
+    );
+    CREATE INDEX IF NOT EXISTS idx_price_bars_lookup ON price_bars(symbol, timeframe, adjustment, timestamp);
+
+    CREATE TABLE IF NOT EXISTS corporate_actions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL,
+      action_date TEXT NOT NULL,
+      action_type TEXT NOT NULL,
+      ratio REAL NOT NULL DEFAULT 1,
+      cash_amount REAL NOT NULL DEFAULT 0,
+      notes TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS strategies (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      strategy_key TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      thesis TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'Draft',
+      universe_json TEXT NOT NULL DEFAULT '[]',
+      timeframe TEXT NOT NULL DEFAULT '1d',
+      current_version INTEGER NOT NULL DEFAULT 1,
+      is_archived INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_strategies_status ON strategies(status, is_archived);
+
+    CREATE TABLE IF NOT EXISTS strategy_versions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      strategy_id INTEGER NOT NULL REFERENCES strategies(id) ON DELETE CASCADE,
+      version_number INTEGER NOT NULL,
+      spec_yaml TEXT NOT NULL,
+      spec_json TEXT NOT NULL,
+      change_notes TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT 'local',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(strategy_id, version_number)
+    );
+
+    CREATE TABLE IF NOT EXISTS backtest_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      strategy_id INTEGER NOT NULL REFERENCES strategies(id) ON DELETE CASCADE,
+      strategy_version_id INTEGER NOT NULL REFERENCES strategy_versions(id) ON DELETE CASCADE,
+      symbols_json TEXT NOT NULL,
+      start_date TEXT NOT NULL,
+      end_date TEXT NOT NULL,
+      initial_capital REAL NOT NULL,
+      commission_per_share REAL NOT NULL,
+      slippage_bps REAL NOT NULL,
+      same_bar_resolution TEXT NOT NULL DEFAULT 'stop_first',
+      seed INTEGER NOT NULL DEFAULT 42,
+      reproducibility_hash TEXT NOT NULL,
+      spec_yaml_snapshot TEXT NOT NULL,
+      metrics_json TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'completed',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_backtest_runs_strategy ON backtest_runs(strategy_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS backtest_trades (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      backtest_run_id INTEGER NOT NULL REFERENCES backtest_runs(id) ON DELETE CASCADE,
+      symbol TEXT NOT NULL,
+      direction TEXT NOT NULL,
+      signal_date TEXT NOT NULL,
+      entry_date TEXT NOT NULL,
+      exit_date TEXT NOT NULL,
+      entry_price REAL NOT NULL,
+      exit_price REAL NOT NULL,
+      shares INTEGER NOT NULL,
+      stop_price REAL NOT NULL,
+      gross_pnl REAL NOT NULL,
+      commission REAL NOT NULL,
+      slippage_cost REAL NOT NULL,
+      net_pnl REAL NOT NULL,
+      return_pct REAL NOT NULL,
+      r_multiple REAL NOT NULL,
+      holding_bars INTEGER NOT NULL,
+      exit_reason TEXT NOT NULL,
+      volatility_regime TEXT NOT NULL,
+      market_regime TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_backtest_trades_run ON backtest_trades(backtest_run_id);
+
+    CREATE TABLE IF NOT EXISTS optimization_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      strategy_id INTEGER NOT NULL REFERENCES strategies(id) ON DELETE CASCADE,
+      strategy_version_id INTEGER NOT NULL REFERENCES strategy_versions(id) ON DELETE CASCADE,
+      method TEXT NOT NULL DEFAULT 'grid',
+      objective TEXT NOT NULL DEFAULT 'sharpe',
+      param_x_name TEXT NOT NULL,
+      param_y_name TEXT NOT NULL,
+      config_json TEXT NOT NULL,
+      result_json TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'completed',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS optimization_results (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      optimization_run_id INTEGER NOT NULL REFERENCES optimization_runs(id) ON DELETE CASCADE,
+      param_x_value REAL NOT NULL,
+      param_y_value REAL NOT NULL,
+      sharpe REAL NOT NULL,
+      profit_factor REAL NOT NULL,
+      net_pnl REAL NOT NULL,
+      max_drawdown_pct REAL NOT NULL,
+      trades INTEGER NOT NULL,
+      neighborhood_score REAL NOT NULL,
+      is_stable_region INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS validation_runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      strategy_id INTEGER NOT NULL REFERENCES strategies(id) ON DELETE CASCADE,
+      strategy_version_id INTEGER NOT NULL REFERENCES strategy_versions(id) ON DELETE CASCADE,
+      mode TEXT NOT NULL DEFAULT 'rolling',
+      holdout_pct REAL NOT NULL DEFAULT 20,
+      holdout_unlocked INTEGER NOT NULL DEFAULT 0,
+      verdict TEXT NOT NULL,
+      can_mark_validated INTEGER NOT NULL DEFAULT 0,
+      result_json TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS validation_windows (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      validation_run_id INTEGER NOT NULL REFERENCES validation_runs(id) ON DELETE CASCADE,
+      window_index INTEGER NOT NULL,
+      train_start TEXT NOT NULL,
+      train_end TEXT NOT NULL,
+      test_start TEXT NOT NULL,
+      test_end TEXT NOT NULL,
+      is_return_pct REAL NOT NULL,
+      is_sharpe REAL NOT NULL,
+      oos_return_pct REAL NOT NULL,
+      oos_sharpe REAL NOT NULL,
+      oos_drawdown_pct REAL NOT NULL,
+      oos_trades INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ai_threads (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      provider TEXT NOT NULL DEFAULT 'gemini',
+      model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
+      strategy_id INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS ai_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      thread_id INTEGER NOT NULL REFERENCES ai_threads(id) ON DELETE CASCADE,
+      role TEXT NOT NULL,
+      content TEXT NOT NULL,
+      extracted_yaml TEXT,
+      provider TEXT,
+      model TEXT,
+      prompt_tokens INTEGER DEFAULT 0,
+      completion_tokens INTEGER DEFAULT 0,
+      estimated_cost_usd REAL DEFAULT 0,
+      latency_ms INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_ai_messages_thread ON ai_messages(thread_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS ai_usage (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      thread_id INTEGER REFERENCES ai_threads(id) ON DELETE SET NULL,
+      provider TEXT NOT NULL,
+      model TEXT NOT NULL,
+      prompt_tokens INTEGER NOT NULL DEFAULT 0,
+      completion_tokens INTEGER NOT NULL DEFAULT 0,
+      estimated_cost_usd REAL NOT NULL DEFAULT 0,
+      latency_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS journal_trades (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL,
+      direction TEXT NOT NULL DEFAULT 'long',
+      entry_time TEXT NOT NULL,
+      exit_time TEXT,
+      planned_entry REAL NOT NULL,
+      actual_entry REAL NOT NULL,
+      planned_exit REAL,
+      actual_exit REAL,
+      planned_qty INTEGER NOT NULL,
+      actual_qty INTEGER NOT NULL,
+      stop_price REAL NOT NULL,
+      target_price REAL,
+      strategy_name TEXT NOT NULL DEFAULT '',
+      setup_tag TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      emotions TEXT NOT NULL DEFAULT 'Calm',
+      mistakes_json TEXT NOT NULL DEFAULT '[]',
+      realized_pnl REAL NOT NULL DEFAULT 0,
+      r_multiple REAL NOT NULL DEFAULT 0,
+      is_deleted INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS journal_attachments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      journal_trade_id INTEGER NOT NULL REFERENCES journal_trades(id) ON DELETE CASCADE,
+      label TEXT NOT NULL,
+      file_ref TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS paper_orders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL,
+      direction TEXT NOT NULL DEFAULT 'long',
+      strategy_name TEXT NOT NULL,
+      entry_date TEXT NOT NULL,
+      entry_price REAL NOT NULL,
+      current_price REAL NOT NULL,
+      shares INTEGER NOT NULL,
+      stop_price REAL NOT NULL,
+      target_price REAL,
+      leverage_factor REAL NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'OPEN',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      actor TEXT NOT NULL DEFAULT 'system',
+      action TEXT NOT NULL,
+      resource TEXT NOT NULL,
+      details_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
+
+    CREATE TABLE IF NOT EXISTS moomoo_connections (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      auth_mode TEXT NOT NULL DEFAULT 'oauth_pkce',
+      connected INTEGER NOT NULL DEFAULT 0,
+      account_label TEXT NOT NULL DEFAULT 'Paper Research Account',
+      granted_scopes TEXT NOT NULL DEFAULT 'quote.history,quote.snapshot',
+      token_expires_at TEXT,
+      opend_host TEXT NOT NULL DEFAULT '127.0.0.1',
+      opend_port INTEGER NOT NULL DEFAULT 11111,
+      quota_used INTEGER NOT NULL DEFAULT 5,
+      quota_limit INTEGER NOT NULL DEFAULT 1000,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+}
+
+let seeded = false;
+
+export function initializeDatabase(): void {
+  initializeSchema();
+  ensureSeeded();
+}
+
+export function ensureSeeded(): void {
+  if (seeded) return;
+  seeded = true;
+  try {
+    seedInitialData();
+  } catch (err) {
+    seeded = false;
+    throw err;
+  }
+}
+
+export function hashPassword(password: string, salt?: string): { hash: string; salt: string } {
+  const actualSalt = salt ?? crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, actualSalt, 64).toString('hex');
+  return { hash: derived, salt: actualSalt };
+}
+
+export function verifyPassword(password: string, storedHash: string, storedSalt: string): boolean {
+  const { hash } = hashPassword(password, storedSalt);
+  const a = Buffer.from(hash, 'hex');
+  const b = Buffer.from(storedHash, 'hex');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+export function hashSessionToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export function writeAuditLog(actor: string, action: string, resource: string, details: Record<string, unknown> = {}): void {
+  db.prepare(
+    `INSERT INTO audit_logs (actor, action, resource, details_json) VALUES (?, ?, ?, ?)`
+  ).run(actor, action, resource, JSON.stringify(details));
+}
+
+export function storePriceBars(
+  symbol: string,
+  timeframe: Timeframe,
+  adjustment: AdjustmentType,
+  bars: OHLCVBar[],
+  provider: string
+): void {
+  const upper = symbol.toUpperCase();
+  const insertBar = db.prepare(`
+    INSERT OR REPLACE INTO price_bars (symbol, timeframe, adjustment, timestamp, open, high, low, close, volume)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const tx = db.transaction((rows: OHLCVBar[]) => {
+    for (const b of rows) {
+      insertBar.run(upper, timeframe, adjustment, b.timestamp, b.open, b.high, b.low, b.close, b.volume);
+    }
+  });
+  tx(bars);
+
+  const report = validateOHLCVBars(upper, timeframe, adjustment, bars);
+  db.prepare(`
+    INSERT INTO datasets (symbol, timeframe, adjustment, provider, start_date, end_date, bar_count, missing_bars, duplicate_bars, warnings_json, last_updated)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    ON CONFLICT(symbol, timeframe, adjustment) DO UPDATE SET
+      provider = excluded.provider,
+      start_date = excluded.start_date,
+      end_date = excluded.end_date,
+      bar_count = excluded.bar_count,
+      missing_bars = excluded.missing_bars,
+      duplicate_bars = excluded.duplicate_bars,
+      warnings_json = excluded.warnings_json,
+      last_updated = datetime('now')
+  `).run(
+    upper,
+    timeframe,
+    adjustment,
+    provider,
+    report.startDate,
+    report.endDate,
+    report.barCount,
+    report.missingBars,
+    report.duplicateBars,
+    JSON.stringify(report.warnings)
+  );
+}
+
+export function loadPriceBars(
+  symbol: string,
+  timeframe: Timeframe = '1d',
+  adjustment: AdjustmentType = 'forward',
+  startDate?: string,
+  endDate?: string
+): OHLCVBar[] {
+  const upper = symbol.toUpperCase();
+  let sql = `SELECT timestamp, open, high, low, close, volume FROM price_bars WHERE symbol = ? AND timeframe = ? AND adjustment = ?`;
+  const params: unknown[] = [upper, timeframe, adjustment];
+  if (startDate) {
+    sql += ` AND timestamp >= ?`;
+    params.push(startDate);
+  }
+  if (endDate) {
+    sql += ` AND timestamp <= ?`;
+    params.push(endDate.length === 10 ? `${endDate}T23:59:59` : endDate);
+  }
+  sql += ` ORDER BY timestamp ASC`;
+
+  let rows = db.prepare(sql).all(...params) as OHLCVBar[];
+  if (rows.length === 0) {
+    // Auto-populate deterministic local cache for requested timeframe/adjustment
+    const generated = generateHistoricalBars(upper, timeframe, '2019-01-02', '2026-12-01', adjustment);
+    storePriceBars(upper, timeframe, adjustment, generated, 'Local Cache (Moomoo Ready)');
+    rows = db.prepare(sql).all(...params) as OHLCVBar[];
+  }
+  return rows;
+}
+
+function seedInitialData(): void {
+  db.prepare(`INSERT OR IGNORE INTO settings (id) VALUES (1)`).run();
+  db.prepare(`INSERT OR IGNORE INTO moomoo_connections (id) VALUES (1)`).run();
+
+  const symbolCount = (db.prepare(`SELECT COUNT(*) as c FROM symbols`).get() as { c: number }).c;
+  if (symbolCount === 0) {
+    const defaults = [
+      { symbol: 'SOXL', name: 'Direxion Daily Semiconductor Bull 3X', asset_class: 'Leveraged ETF', leverage: 3 },
+      { symbol: 'SOXS', name: 'Direxion Daily Semiconductor Bear 3X', asset_class: 'Leveraged ETF', leverage: 3 },
+      { symbol: 'QQQ', name: 'Invesco QQQ Trust (Nasdaq-100)', asset_class: 'Index ETF', leverage: 1 },
+      { symbol: 'SPY', name: 'SPDR S&P 500 ETF Trust', asset_class: 'Index ETF', leverage: 1 },
+      { symbol: 'TSLA', name: 'Tesla, Inc.', asset_class: 'Equity', leverage: 1 },
+    ];
+    const ins = db.prepare(
+      `INSERT INTO symbols (symbol, name, asset_class, leverage_factor) VALUES (?, ?, ?, ?)`
+    );
+    for (const s of defaults) {
+      ins.run(s.symbol, s.name, s.asset_class, s.leverage);
+      const bars = generateHistoricalBars(s.symbol, '1d', '2019-01-02', '2026-12-01', 'forward');
+      storePriceBars(s.symbol, '1d', 'forward', bars, 'Moomoo Cache (Seed)');
+    }
+
+    db.prepare(
+      `INSERT INTO corporate_actions (symbol, action_date, action_type, ratio, notes) VALUES (?, ?, ?, ?, ?)`
+    ).run('SOXL', '2021-03-02', 'split', 15, '15-for-1 forward stock split');
+    db.prepare(
+      `INSERT INTO corporate_actions (symbol, action_date, action_type, ratio, notes) VALUES (?, ?, ?, ?, ?)`
+    ).run('TSLA', '2022-08-25', 'split', 3, '3-for-1 forward stock split');
+  }
+
+  const stratCount = (db.prepare(`SELECT COUNT(*) as c FROM strategies`).get() as { c: number }).c;
+  if (stratCount === 0) {
+    for (const ex of EXAMPLE_STRATEGY_YAMLS) {
+      const parsed = parseAndValidateStrategy(ex.yaml);
+      if (!parsed.valid || !parsed.spec) continue;
+      const res = db
+        .prepare(
+          `INSERT INTO strategies (strategy_key, name, thesis, status, universe_json, timeframe, current_version)
+           VALUES (?, ?, ?, ?, ?, ?, 1)`
+        )
+        .run(
+          ex.id,
+          ex.name,
+          ex.thesis,
+          ex.status,
+          JSON.stringify(parsed.spec.universe),
+          parsed.spec.timeframe
+        );
+      const strategyId = Number(res.lastInsertRowid);
+      const verRes = db
+        .prepare(
+          `INSERT INTO strategy_versions (strategy_id, version_number, spec_yaml, spec_json, change_notes)
+           VALUES (?, 1, ?, ?, ?)`
+        )
+        .run(strategyId, ex.yaml, JSON.stringify(parsed.spec), 'Initial seed specification');
+
+      // Seed one deterministic baseline backtest for the primary SOXL strategy
+      if (ex.id === 'soxl_stoch_macd_v1') {
+        const versionId = Number(verRes.lastInsertRowid);
+        const barsMap: Record<string, OHLCVBar[]> = {};
+        for (const sym of parsed.spec.universe) {
+          barsMap[sym] = loadPriceBars(sym, '1d', 'forward');
+        }
+        const bt = runBacktest(
+          {
+            strategySpec: parsed.spec,
+            symbols: parsed.spec.universe,
+            startDate: '2021-01-04',
+            endDate: '2026-11-30',
+            initialCapital: 25000,
+            commissionPerShare: parsed.spec.costs.commission_per_share,
+            slippageBps: parsed.spec.costs.slippage_bps,
+            sameBarResolution: 'stop_first',
+            seed: 42,
+          },
+          barsMap
+        );
+        const btRun = db
+          .prepare(
+            `INSERT INTO backtest_runs (
+               strategy_id, strategy_version_id, symbols_json, start_date, end_date,
+               initial_capital, commission_per_share, slippage_bps, same_bar_resolution,
+               seed, reproducibility_hash, spec_yaml_snapshot, metrics_json, result_json
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            strategyId,
+            versionId,
+            JSON.stringify(parsed.spec.universe),
+            '2021-01-04',
+            '2026-11-30',
+            25000,
+            parsed.spec.costs.commission_per_share,
+            parsed.spec.costs.slippage_bps,
+            'stop_first',
+            42,
+            bt.reproducibilityHash,
+            ex.yaml,
+            JSON.stringify(bt.metrics),
+            JSON.stringify(bt)
+          );
+
+        const btId = Number(btRun.lastInsertRowid);
+        const insTrade = db.prepare(`
+          INSERT INTO backtest_trades (
+            backtest_run_id, symbol, direction, signal_date, entry_date, exit_date,
+            entry_price, exit_price, shares, stop_price, gross_pnl, commission,
+            slippage_cost, net_pnl, return_pct, r_multiple, holding_bars,
+            exit_reason, volatility_regime, market_regime
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        const tx = db.transaction(() => {
+          for (const t of bt.trades) {
+            insTrade.run(
+              btId,
+              t.symbol,
+              t.direction,
+              t.signalDate,
+              t.entryDate,
+              t.exitDate,
+              t.entryPrice,
+              t.exitPrice,
+              t.shares,
+              t.stopPrice,
+              t.grossPnl,
+              t.commission,
+              t.slippageCost,
+              t.netPnl,
+              t.returnPct,
+              t.rMultiple,
+              t.holdingBars,
+              t.exitReason,
+              t.volatilityRegime,
+              t.marketRegime
+            );
+          }
+        });
+        tx();
+      }
+    }
+  }
+
+  const paperCount = (db.prepare(`SELECT COUNT(*) as c FROM paper_orders`).get() as { c: number }).c;
+  if (paperCount === 0) {
+    const soxlBars = loadPriceBars('SOXL', '1d', 'forward');
+    const qqqBars = loadPriceBars('QQQ', '1d', 'forward');
+    const soxlLast = soxlBars[soxlBars.length - 1]?.close ?? 38.4;
+    const qqqLast = qqqBars[qqqBars.length - 1]?.close ?? 512.0;
+
+    const soxlEntry = Number((soxlLast * 0.96).toFixed(2));
+    const soxlStop = Number((soxlLast * 0.88).toFixed(2));
+    const soxlShares = Math.max(
+      1,
+      Math.min(Math.floor((25000 * 0.18) / soxlEntry), Math.floor(250 / Math.max(0.5, soxlEntry - soxlStop)))
+    );
+
+    db.prepare(
+      `INSERT INTO paper_orders (symbol, direction, strategy_name, entry_date, entry_price, current_price, shares, stop_price, target_price, leverage_factor, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')`
+    ).run(
+      'SOXL',
+      'long',
+      'SOXL Stoch RSI + MACD Swing',
+      '2026-11-24',
+      soxlEntry,
+      soxlLast,
+      soxlShares,
+      soxlStop,
+      Number((soxlLast * 1.12).toFixed(2)),
+      3
+    );
+
+    const qqqEntry = Number((qqqLast * 0.985).toFixed(2));
+    const qqqStop = Number((qqqLast * 0.945).toFixed(2));
+    const qqqShares = Math.max(
+      1,
+      Math.min(Math.floor((25000 * 0.22) / qqqEntry), Math.floor(220 / Math.max(0.5, qqqEntry - qqqStop)))
+    );
+
+    db.prepare(
+      `INSERT INTO paper_orders (symbol, direction, strategy_name, entry_date, entry_price, current_price, shares, stop_price, target_price, leverage_factor, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')`
+    ).run(
+      'QQQ',
+      'long',
+      'QQQ Bollinger Oversold Reversion',
+      '2026-11-27',
+      qqqEntry,
+      qqqLast,
+      qqqShares,
+      qqqStop,
+      Number((qqqLast * 1.06).toFixed(2)),
+      1
+    );
+  }
+
+  const journalCount = (db.prepare(`SELECT COUNT(*) as c FROM journal_trades`).get() as { c: number }).c;
+  if (journalCount === 0) {
+    const sampleTrades = [
+      {
+        symbol: 'SOXL',
+        direction: 'long',
+        entry_time: '2026-10-14 09:35',
+        exit_time: '2026-10-23 15:40',
+        planned_entry: 31.2,
+        actual_entry: 31.45,
+        planned_exit: 35.8,
+        actual_exit: 35.4,
+        planned_qty: 80,
+        actual_qty: 80,
+        stop_price: 28.1,
+        target_price: 36.0,
+        strategy_name: 'SOXL Stoch RSI + MACD Swing',
+        setup_tag: 'Stoch RSI Cross + EMA9',
+        notes: 'Clean signal at prior close. Entered next open with slight gap slippage; took profit near resistance.',
+        emotions: 'Disciplined',
+        mistakes: ['Chased open slightly'],
+        realized_pnl: 316.0,
+        r_multiple: 1.18,
+      },
+      {
+        symbol: 'QQQ',
+        direction: 'long',
+        entry_time: '2026-10-28 09:32',
+        exit_time: '2026-11-05 14:15',
+        planned_entry: 486.0,
+        actual_entry: 486.2,
+        planned_exit: 504.0,
+        actual_exit: 505.4,
+        planned_qty: 12,
+        actual_qty: 12,
+        stop_price: 468.0,
+        target_price: 505.0,
+        strategy_name: 'QQQ Bollinger Oversold Reversion',
+        setup_tag: 'Lower BB + RSI < 36',
+        notes: 'Followed plan completely; held through mild day-2 pullback without moving stop.',
+        emotions: 'Calm',
+        mistakes: [],
+        realized_pnl: 230.4,
+        r_multiple: 1.06,
+      },
+      {
+        symbol: 'TSLA',
+        direction: 'long',
+        entry_time: '2026-11-09 09:36',
+        exit_time: '2026-11-12 11:20',
+        planned_entry: 258.0,
+        actual_entry: 261.5,
+        planned_exit: 285.0,
+        actual_exit: 244.0,
+        planned_qty: 15,
+        actual_qty: 18,
+        stop_price: 244.0,
+        target_price: 285.0,
+        strategy_name: 'TSLA Donchian Trend Breakout',
+        setup_tag: '20d High Breakout',
+        notes: 'Oversized by 3 shares and entered above planned breakout limit; stopped out cleanly at planned level.',
+        emotions: 'FOMO',
+        mistakes: ['Oversized position', 'Entered above limit'],
+        realized_pnl: -315.0,
+        r_multiple: -1.25,
+      },
+      {
+        symbol: 'SOXL',
+        direction: 'long',
+        entry_time: '2026-11-18 09:31',
+        exit_time: '2026-11-26 15:50',
+        planned_entry: 34.0,
+        actual_entry: 34.1,
+        planned_exit: 38.5,
+        actual_exit: 37.9,
+        planned_qty: 75,
+        actual_qty: 75,
+        stop_price: 30.8,
+        target_price: 38.5,
+        strategy_name: 'SOXL Stoch RSI + MACD Swing',
+        setup_tag: 'MACD Inflection',
+        notes: 'Exited slightly early ahead of holiday shortened session per risk plan.',
+        emotions: 'Calm',
+        mistakes: ['Exited before target'],
+        realized_pnl: 285.0,
+        r_multiple: 1.15,
+      },
+    ];
+
+    const insJ = db.prepare(`
+      INSERT INTO journal_trades (
+        symbol, direction, entry_time, exit_time, planned_entry, actual_entry,
+        planned_exit, actual_exit, planned_qty, actual_qty, stop_price, target_price,
+        strategy_name, setup_tag, notes, emotions, mistakes_json, realized_pnl, r_multiple
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const j of sampleTrades) {
+      insJ.run(
+        j.symbol,
+        j.direction,
+        j.entry_time,
+        j.exit_time,
+        j.planned_entry,
+        j.actual_entry,
+        j.planned_exit,
+        j.actual_exit,
+        j.planned_qty,
+        j.actual_qty,
+        j.stop_price,
+        j.target_price,
+        j.strategy_name,
+        j.setup_tag,
+        j.notes,
+        j.emotions,
+        JSON.stringify(j.mistakes),
+        j.realized_pnl,
+        j.r_multiple
+      );
+    }
+  }
+}

@@ -1,0 +1,783 @@
+import React, { useMemo, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  ResponsiveContainer,
+  ComposedChart,
+  Bar,
+  Line,
+  XAxis,
+  YAxis,
+  Tooltip,
+  CartesianGrid,
+  ReferenceLine,
+  Cell,
+} from 'recharts';
+import {
+  Plus,
+  Trash2,
+  RefreshCw,
+  Download,
+  Upload,
+  AlertTriangle,
+  CheckCircle2,
+} from 'lucide-react';
+import { apiFetch, downloadTextFile, fmtCurrency } from '../lib/api';
+import { SingleSymbolPicker } from '../components/SymbolSelector';
+import { POPULAR_SYMBOL_CATALOG } from '../lib/symbolCatalog';
+import type { AdjustmentType, DataQualityReport, Timeframe } from '../quant/types';
+
+interface SymbolRow {
+  symbol: string;
+  name: string;
+  asset_class: string;
+  leverage_factor: number;
+  start_date: string | null;
+  end_date: string | null;
+  bar_count: number | null;
+  missing_bars: number | null;
+  duplicate_bars: number | null;
+  warnings: string[];
+  last_updated: string | null;
+  provider: string | null;
+}
+
+interface CandleRow {
+  timestamp: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  ema9: number | null;
+  ema21: number | null;
+  sma50: number | null;
+  sma200: number | null;
+  bbUpper: number | null;
+  bbLower: number | null;
+  vwap: number | null;
+  macdLine: number | null;
+  macdSignal: number | null;
+  macdHist: number | null;
+  stochK: number | null;
+  stochD: number | null;
+}
+
+// Custom Candlestick shape rendered inside Recharts Bar using [low, high] range
+function CandlestickShape(props: any) {
+  const { x, y, width, height, payload } = props;
+  if (!payload || typeof y !== 'number' || typeof height !== 'number') return null;
+  const { open, close, high, low } = payload;
+  const range = Math.max(0.0001, high - low);
+  const pxPerDollar = height / range;
+  const openY = y + (high - open) * pxPerDollar;
+  const closeY = y + (high - close) * pxPerDollar;
+  const bodyTop = Math.min(openY, closeY);
+  const bodyHeight = Math.max(1.5, Math.abs(closeY - openY));
+  const isUp = close >= open;
+  const color = isUp ? '#10B981' : '#EF4444';
+  const cx = x + width / 2;
+  const candleWidth = Math.max(2, Math.min(10, width * 0.72));
+
+  return (
+    <g>
+      <line x1={cx} y1={y} x2={cx} y2={y + height} stroke={color} strokeWidth={1} />
+      <rect
+        x={cx - candleWidth / 2}
+        y={bodyTop}
+        width={candleWidth}
+        height={bodyHeight}
+        fill={isUp ? '#10B981' : '#EF4444'}
+        stroke={color}
+        strokeWidth={0.5}
+      />
+    </g>
+  );
+}
+
+const TIMEFRAMES: Timeframe[] = ['1d', '4h', '1h', '15m', '5m', '1m'];
+const ADJUSTMENTS: Array<{ id: AdjustmentType; label: string }> = [
+  { id: 'forward', label: 'Forward Adjusted' },
+  { id: 'backward', label: 'Backward Adjusted' },
+  { id: 'unadjusted', label: 'Unadjusted Raw' },
+];
+
+export function MarketDataPage() {
+  const qc = useQueryClient();
+  const [selectedSymbol, setSelectedSymbol] = useState('SOXL');
+  const [timeframe, setTimeframe] = useState<Timeframe>('1d');
+  const [adjustment, setAdjustment] = useState<AdjustmentType>('forward');
+  const [barLimit, setBarLimit] = useState(140);
+
+  // Overlays
+  const [showEma9, setShowEma9] = useState(true);
+  const [showEma21, setShowEma21] = useState(true);
+  const [showSma50, setShowSma50] = useState(false);
+  const [showBB, setShowBB] = useState(false);
+  const [showVwap, setShowVwap] = useState(false);
+
+  // Add symbol form
+  const [newTicker, setNewTicker] = useState('');
+  const [newName, setNewName] = useState('');
+  const [newClass, setNewClass] = useState<'Equity' | 'Index ETF' | 'Leveraged ETF' | 'Sector ETF'>('Equity');
+  const [newLeverage, setNewLeverage] = useState(1);
+
+  // CSV Import modal
+  const [showCsvImport, setShowCsvImport] = useState(false);
+  const [csvText, setCsvText] = useState(
+    'timestamp,open,high,low,close,volume\n2026-11-24,38.10,39.40,37.80,39.15,45200000\n2026-11-25,39.20,40.10,38.75,39.90,48100000'
+  );
+  const [statusMessage, setStatusMessage] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const symbolsQuery = useQuery({
+    queryKey: ['symbols'],
+    queryFn: () => apiFetch<{ symbols: SymbolRow[] }>('/api/symbols'),
+  });
+
+  const candlesQuery = useQuery({
+    queryKey: ['candles', selectedSymbol, timeframe, adjustment, barLimit],
+    queryFn: () =>
+      apiFetch<{
+        symbol: string;
+        quality: DataQualityReport;
+        corporateActions: Array<{ id: number; action_date: string; action_type: string; ratio: number; notes: string }>;
+        candles: CandleRow[];
+      }>(`/api/data/candles?symbol=${encodeURIComponent(selectedSymbol)}&timeframe=${timeframe}&adjustment=${adjustment}&limit=${barLimit}`),
+  });
+
+  const addSymbolMutation = useMutation({
+    mutationFn: () =>
+      apiFetch('/api/symbols', {
+        method: 'POST',
+        body: JSON.stringify({
+          symbol: newTicker.trim().toUpperCase(),
+          name: newName.trim() || undefined,
+          asset_class: newClass,
+          leverage_factor: newLeverage,
+        }),
+      }),
+    onSuccess: () => {
+      const added = newTicker.trim().toUpperCase();
+      setNewTicker('');
+      setNewName('');
+      setSelectedSymbol(added);
+      setStatusMessage({ ok: true, text: `Added ${added} and populated local daily OHLCV cache.` });
+      qc.invalidateQueries({ queryKey: ['symbols'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+    },
+    onError: (err) => setStatusMessage({ ok: false, text: err instanceof Error ? err.message : 'Failed to add symbol.' }),
+  });
+
+  const deleteSymbolMutation = useMutation({
+    mutationFn: (sym: string) => apiFetch(`/api/symbols/${encodeURIComponent(sym)}`, { method: 'DELETE' }),
+    onSuccess: (_d, sym) => {
+      setStatusMessage({ ok: true, text: `Removed ${sym} from watchlist.` });
+      if (selectedSymbol === sym) setSelectedSymbol('SOXL');
+      qc.invalidateQueries({ queryKey: ['symbols'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+    },
+  });
+
+  const syncMutation = useMutation({
+    mutationFn: (provider: 'moomoo' | 'yahoo') =>
+      apiFetch<{ quality: DataQualityReport }>('/api/data/download', {
+        method: 'POST',
+        body: JSON.stringify({
+          symbol: selectedSymbol,
+          timeframe,
+          adjustment,
+          provider,
+        }),
+      }),
+    onSuccess: (res, provider) => {
+      setStatusMessage({
+        ok: true,
+        text: `Synced ${res.quality.barCount.toLocaleString()} bars (${timeframe}, ${adjustment}) via ${
+          provider === 'moomoo' ? 'MoomooProvider' : 'YahooProvider fallback'
+        }.`,
+      });
+      qc.invalidateQueries({ queryKey: ['candles', selectedSymbol] });
+      qc.invalidateQueries({ queryKey: ['symbols'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+    },
+    onError: (err) => setStatusMessage({ ok: false, text: err instanceof Error ? err.message : 'Sync failed.' }),
+  });
+
+  const csvImportMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<{ importedCount: number }>('/api/data/import-csv', {
+        method: 'POST',
+        body: JSON.stringify({ symbol: selectedSymbol, timeframe, adjustment, csvText }),
+      }),
+    onSuccess: (res) => {
+      setShowCsvImport(false);
+      setStatusMessage({ ok: true, text: `Imported ${res.importedCount} validated OHLCV bar(s) into ${selectedSymbol}.` });
+      qc.invalidateQueries({ queryKey: ['candles', selectedSymbol] });
+      qc.invalidateQueries({ queryKey: ['symbols'] });
+    },
+    onError: (err) => setStatusMessage({ ok: false, text: err instanceof Error ? err.message : 'CSV import failed.' }),
+  });
+
+  const chartData = useMemo(() => {
+    const raw = candlesQuery.data?.candles ?? [];
+    return raw.map((c) => ({
+      ...c,
+      shortDate: timeframe === '1d' ? c.timestamp.slice(2, 10) : c.timestamp.slice(5, 16),
+      candleRange: [c.low, c.high] as [number, number],
+      isUp: c.close >= c.open,
+    }));
+  }, [candlesQuery.data?.candles, timeframe]);
+
+  const priceDomain = useMemo(() => {
+    if (chartData.length === 0) return [0, 100];
+    let min = Infinity;
+    let max = -Infinity;
+    for (const c of chartData) {
+      if (c.low < min) min = c.low;
+      if (c.high > max) max = c.high;
+    }
+    const pad = (max - min) * 0.08 || 1;
+    return [Number((min - pad).toFixed(2)), Number((max + pad).toFixed(2))];
+  }, [chartData]);
+
+  const handleExportCsv = async () => {
+    try {
+      const csv = await apiFetch<string>(
+        `/api/data/export-csv?symbol=${encodeURIComponent(selectedSymbol)}&timeframe=${timeframe}&adjustment=${adjustment}`
+      );
+      downloadTextFile(`${selectedSymbol}_${timeframe}_${adjustment}.csv`, csv, 'text/csv;charset=utf-8');
+    } catch (err) {
+      setStatusMessage({ ok: false, text: err instanceof Error ? err.message : 'CSV export failed.' });
+    }
+  };
+
+  const symbols = symbolsQuery.data?.symbols ?? [];
+  const quality = candlesQuery.data?.quality;
+  const latestBar = chartData[chartData.length - 1];
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-50">
+            Market Data & Charts
+          </h1>
+          <p className="mt-1 text-sm text-slate-400">
+            Manage Moomoo / Yahoo / CSV historical cache, validate OHLCV integrity, and inspect technical overlays.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap lg:flex-nowrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={syncMutation.isPending}
+            onClick={() => syncMutation.mutate('moomoo')}
+            className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncMutation.isPending ? 'animate-spin' : ''}`} />
+            <span>Refresh from Moomoo</span>
+          </button>
+          <button
+            type="button"
+            disabled={syncMutation.isPending}
+            onClick={() => syncMutation.mutate('yahoo')}
+            className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg bg-[#111827] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium cursor-pointer whitespace-nowrap"
+          >
+            <span>Yahoo Fallback</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowCsvImport((s) => !s)}
+            className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg bg-[#111827] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium cursor-pointer whitespace-nowrap"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>Import CSV</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg bg-[#111827] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium cursor-pointer whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export CSV</span>
+          </button>
+        </div>
+      </div>
+
+      {statusMessage && (
+        <div
+          role="status"
+          className={`flex items-center gap-2.5 p-3.5 rounded-lg text-xs border ${
+            statusMessage.ok
+              ? 'bg-emerald-950/40 border-emerald-800/60 text-emerald-200'
+              : 'bg-red-950/40 border-red-800/60 text-red-200'
+          }`}
+        >
+          {statusMessage.ok ? <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" /> : <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />}
+          <span>{statusMessage.text}</span>
+        </div>
+      )}
+
+      {showCsvImport && (
+        <div className="p-5 rounded-xl bg-[#111827] border border-slate-700 space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-100">
+              Import OHLCV CSV into {selectedSymbol} ({timeframe}, {adjustment})
+            </h2>
+            <button
+              type="button"
+              onClick={() => setShowCsvImport(false)}
+              className="text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+            >
+              Close
+            </button>
+          </div>
+          <textarea
+            rows={5}
+            value={csvText}
+            onChange={(e) => setCsvText(e.target.value)}
+            aria-label="OHLCV CSV text"
+            className="w-full p-3 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-xs text-slate-200"
+          />
+          <button
+            type="button"
+            onClick={() => csvImportMutation.mutate()}
+            disabled={csvImportMutation.isPending}
+            className="h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
+          >
+            Validate & Store Bars
+          </button>
+        </div>
+      )}
+
+      {/* Main Split: Watchlist + Charts */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+        {/* Left: Watchlist & Add Symbol */}
+        <aside className="xl:col-span-3 space-y-4">
+          <div className="p-3.5 rounded-xl bg-[#111827] border border-slate-800 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Choose / Add Symbol
+              </h2>
+              <span className="text-[11px] font-mono text-slate-500">{symbols.length} tracked</span>
+            </div>
+            <SingleSymbolPicker
+              value={selectedSymbol}
+              buttonLabel={selectedSymbol}
+              placeholder="Search 35+ tickers or enter any symbol..."
+              onSelect={(item) => {
+                setSelectedSymbol(item.symbol);
+                setStatusMessage({
+                  ok: true,
+                  text: `Loaded ${item.symbol} (${item.name}).`,
+                });
+              }}
+            />
+            <div className="flex flex-wrap gap-1.5">
+              {['NVDA', 'TQQQ', 'AAPL', 'AMD', 'MSFT', 'IWM', 'SMH', 'PLTR']
+                .filter((t) => !symbols.some((s) => s.symbol === t))
+                .slice(0, 6)
+                .map((ticker) => {
+                  const meta = POPULAR_SYMBOL_CATALOG.find((c) => c.symbol === ticker);
+                  return (
+                    <button
+                      key={ticker}
+                      type="button"
+                      disabled={addSymbolMutation.isPending}
+                      onClick={() => {
+                        apiFetch('/api/symbols', {
+                          method: 'POST',
+                          body: JSON.stringify({
+                            symbol: ticker,
+                            name: meta?.name,
+                            asset_class: meta?.asset_class ?? 'Equity',
+                            leverage_factor: meta?.leverage_factor ?? 1,
+                          }),
+                        })
+                          .then(() => {
+                            setSelectedSymbol(ticker);
+                            setStatusMessage({
+                              ok: true,
+                              text: `Added ${ticker} (${meta?.name ?? ticker}) and cached daily OHLCV bars.`,
+                            });
+                            qc.invalidateQueries({ queryKey: ['symbols'] });
+                            qc.invalidateQueries({ queryKey: ['dashboard'] });
+                          })
+                          .catch((err) =>
+                            setStatusMessage({
+                              ok: false,
+                              text: err instanceof Error ? err.message : 'Unable to add symbol.',
+                            })
+                          );
+                      }}
+                      className="h-7 px-2 rounded bg-[#0B0F17] hover:bg-slate-800 border border-slate-700/80 font-mono text-[11px] text-slate-300 hover:text-blue-300 cursor-pointer transition-colors"
+                    >
+                      + {ticker}
+                    </button>
+                  );
+                })}
+            </div>
+          </div>
+
+          <div className="rounded-xl bg-[#111827] border border-slate-800 overflow-hidden">
+            <div className="px-4 py-3.5 border-b border-slate-800">
+              <h2 className="text-sm font-semibold text-slate-100">Tracked Symbols</h2>
+            </div>
+            <div className="divide-y divide-slate-800/70 max-h-[380px] overflow-y-auto">
+              {symbols.map((s) => {
+                const active = s.symbol === selectedSymbol;
+                return (
+                  <div
+                    key={s.symbol}
+                    className={`flex items-center justify-between px-4 py-3 transition-colors ${
+                      active ? 'bg-blue-600/15' : 'hover:bg-slate-800/35'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSelectedSymbol(s.symbol)}
+                      className="flex-1 text-left min-w-0 cursor-pointer"
+                    >
+                      <p className={`font-mono text-sm font-semibold ${active ? 'text-blue-300' : 'text-slate-100'}`}>
+                        {s.symbol}
+                      </p>
+                      <p className="text-xs text-slate-400 truncate">{s.name}</p>
+                      <p className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
+                        {(s.bar_count ?? 0).toLocaleString()} bars · {s.asset_class}
+                      </p>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteSymbolMutation.mutate(s.symbol)}
+                      aria-label={`Remove symbol ${s.symbol}`}
+                      className="p-2 text-slate-500 hover:text-red-400 cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Add New Symbol Form */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!newTicker.trim()) return;
+              addSymbolMutation.mutate();
+            }}
+            className="p-4 rounded-xl bg-[#111827] border border-slate-800 space-y-3"
+          >
+            <h3 className="text-sm font-semibold text-slate-100">Add Symbol</h3>
+            <div>
+              <label htmlFor="add-ticker" className="block text-xs text-slate-400 mb-1">
+                Ticker Symbol
+              </label>
+              <input
+                id="add-ticker"
+                type="text"
+                required
+                value={newTicker}
+                onChange={(e) => setNewTicker(e.target.value.toUpperCase())}
+                placeholder="e.g. NVDA"
+                className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </div>
+            <div>
+              <label htmlFor="add-name" className="block text-xs text-slate-400 mb-1">
+                Description (optional)
+              </label>
+              <input
+                id="add-name"
+                type="text"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="NVIDIA Corporation"
+                className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label htmlFor="add-class" className="block text-xs text-slate-400 mb-1">
+                  Asset Class
+                </label>
+                <select
+                  id="add-class"
+                  value={newClass}
+                  onChange={(e) => setNewClass(e.target.value as any)}
+                  className="w-full h-10 px-2 rounded-lg bg-[#0B0F17] border border-slate-700 text-xs text-slate-100"
+                >
+                  <option value="Equity">Equity</option>
+                  <option value="Index ETF">Index ETF</option>
+                  <option value="Leveraged ETF">Leveraged ETF</option>
+                  <option value="Sector ETF">Sector ETF</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="add-lev" className="block text-xs text-slate-400 mb-1">
+                  Leverage
+                </label>
+                <input
+                  id="add-lev"
+                  type="number"
+                  min={1}
+                  max={5}
+                  value={newLeverage}
+                  onChange={(e) => setNewLeverage(Number(e.target.value) || 1)}
+                  className="w-full h-10 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-xs text-slate-100"
+                />
+              </div>
+            </div>
+            <button
+              type="submit"
+              disabled={addSymbolMutation.isPending}
+              className="w-full h-10 inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Add & Cache Symbol</span>
+            </button>
+          </form>
+        </aside>
+
+        {/* Right: Candlestick Chart, Overlays, Sub-Panels & Data Quality */}
+        <div className="xl:col-span-9 space-y-4">
+          {/* Controls Strip */}
+          <div className="p-4 rounded-xl bg-[#111827] border border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-lg font-semibold text-slate-50 mr-1">{selectedSymbol}</span>
+              {latestBar && (
+                <span className="font-mono tabular-nums text-sm text-slate-300 mr-2">
+                  {fmtCurrency(latestBar.close)}
+                </span>
+              )}
+              <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0B0F17] border border-slate-800">
+                {TIMEFRAMES.map((tf) => (
+                  <button
+                    key={tf}
+                    type="button"
+                    onClick={() => setTimeframe(tf)}
+                    className={`px-2.5 py-1 rounded text-xs font-mono cursor-pointer transition-colors ${
+                      timeframe === tf
+                        ? 'bg-blue-600 text-white font-medium'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {tf}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Price adjustment type"
+                value={adjustment}
+                onChange={(e) => setAdjustment(e.target.value as AdjustmentType)}
+                className="h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 text-xs text-slate-200"
+              >
+                {ADJUSTMENTS.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.label}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Visible bar count"
+                value={barLimit}
+                onChange={(e) => setBarLimit(Number(e.target.value))}
+                className="h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 text-xs font-mono text-slate-200"
+              >
+                <option value={90}>90 bars</option>
+                <option value={140}>140 bars</option>
+                <option value={260}>260 bars</option>
+                <option value={500}>500 bars</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Overlay Selector Bar */}
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-2 px-1 text-xs text-slate-300">
+            <span className="text-slate-500">Overlays:</span>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={showEma9} onChange={(e) => setShowEma9(e.target.checked)} className="accent-sky-400" />
+              <span className="text-sky-400">EMA 9</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={showEma21} onChange={(e) => setShowEma21(e.target.checked)} className="accent-amber-400" />
+              <span className="text-amber-400">EMA 21</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={showSma50} onChange={(e) => setShowSma50(e.target.checked)} className="accent-violet-400" />
+              <span className="text-violet-400">SMA 50</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={showBB} onChange={(e) => setShowBB(e.target.checked)} className="accent-slate-400" />
+              <span className="text-slate-300">Bollinger (20,2)</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={showVwap} onChange={(e) => setShowVwap(e.target.checked)} className="accent-pink-400" />
+              <span className="text-pink-400">Rolling VWAP</span>
+            </label>
+          </div>
+
+          {/* Price Candlestick + Overlays Chart */}
+          <div className="p-4 rounded-xl bg-[#111827] border border-slate-800 space-y-4">
+            <div className="h-[310px] w-full" data-testid="candlestick-chart">
+              <ResponsiveContainer width="100%" height="100%">
+                <ComposedChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+                  <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" vertical={false} />
+                  <XAxis dataKey="shortDate" tick={{ fill: '#64748B', fontSize: 11 }} minTickGap={28} />
+                  <YAxis
+                    domain={priceDomain}
+                    orientation="right"
+                    tick={{ fill: '#94A3B8', fontSize: 11 }}
+                    tickFormatter={(v) => `$${v}`}
+                    width={58}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: '#0E1422',
+                      border: '1px solid #334155',
+                      borderRadius: '8px',
+                      fontSize: '12px',
+                    }}
+                    formatter={(value: any, name?: any) => {
+                      const labelName = String(name ?? '');
+                      if (labelName === 'candleRange' && Array.isArray(value)) {
+                        return [`L $${value[0]} – H $${value[1]}`, 'Range'];
+                      }
+                      return [typeof value === 'number' ? `$${value.toFixed(2)}` : value, labelName];
+                    }}
+                    labelFormatter={(label, items) => {
+                      const p = items?.[0]?.payload;
+                      return p
+                        ? `${p.timestamp} · O ${p.open} H ${p.high} L ${p.low} C ${p.close}`
+                        : String(label);
+                    }}
+                  />
+                  <Bar dataKey="candleRange" shape={<CandlestickShape />} isAnimationActive={false} />
+                  {showEma9 && <Line type="monotone" dataKey="ema9" name="EMA 9" stroke="#38BDF8" dot={false} strokeWidth={1.5} isAnimationActive={false} />}
+                  {showEma21 && <Line type="monotone" dataKey="ema21" name="EMA 21" stroke="#F59E0B" dot={false} strokeWidth={1.5} isAnimationActive={false} />}
+                  {showSma50 && <Line type="monotone" dataKey="sma50" name="SMA 50" stroke="#A78BFA" dot={false} strokeWidth={1.5} isAnimationActive={false} />}
+                  {showBB && <Line type="monotone" dataKey="bbUpper" name="BB Upper" stroke="#64748B" strokeDasharray="4 4" dot={false} strokeWidth={1} isAnimationActive={false} />}
+                  {showBB && <Line type="monotone" dataKey="bbLower" name="BB Lower" stroke="#64748B" strokeDasharray="4 4" dot={false} strokeWidth={1} isAnimationActive={false} />}
+                  {showVwap && <Line type="monotone" dataKey="vwap" name="VWAP" stroke="#F472B6" dot={false} strokeWidth={1.2} isAnimationActive={false} />}
+                </ComposedChart>
+              </ResponsiveContainer>
+            </div>
+
+            {/* Volume Sub-panel */}
+            <div className="pt-2 border-t border-slate-800/80">
+              <p className="text-[11px] font-medium text-slate-400 mb-1">Volume</p>
+              <div className="h-[88px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart data={chartData} margin={{ top: 2, right: 12, left: 0, bottom: 0 }}>
+                    <XAxis dataKey="shortDate" hide />
+                    <YAxis
+                      orientation="right"
+                      tick={{ fill: '#64748B', fontSize: 10 }}
+                      tickFormatter={(v) => `${(v / 1_000_000).toFixed(0)}M`}
+                      width={58}
+                    />
+                    <Tooltip
+                      contentStyle={{ backgroundColor: '#0E1422', border: '1px solid #334155', fontSize: '11px' }}
+                      formatter={(v: any) => [Number(v).toLocaleString(), 'Volume']}
+                    />
+                    <Bar dataKey="volume" isAnimationActive={false}>
+                      {chartData.map((entry, idx) => (
+                        <Cell key={idx} fill={entry.isUp ? 'rgba(16,185,129,0.45)' : 'rgba(239,68,68,0.45)'} />
+                      ))}
+                    </Bar>
+                  </ComposedChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            {/* MACD Sub-panel */}
+            <div className="pt-2 border-t border-slate-800/80">
+              <p className="text-[11px] font-medium text-slate-400 mb-1">MACD (12, 26, 9)</p>
+              <div className="h-[108px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart data={chartData} margin={{ top: 2, right: 12, left: 0, bottom: 0 }}>
+                    <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" vertical={false} />
+                    <XAxis dataKey="shortDate" hide />
+                    <YAxis orientation="right" tick={{ fill: '#64748B', fontSize: 10 }} width={58} />
+                    <ReferenceLine y={0} stroke="#334155" />
+                    <Tooltip contentStyle={{ backgroundColor: '#0E1422', border: '1px solid #334155', fontSize: '11px' }} />
+                    <Bar dataKey="macdHist" name="Histogram" isAnimationActive={false}>
+                      {chartData.map((entry, idx) => (
+                        <Cell key={idx} fill={(entry.macdHist ?? 0) >= 0 ? '#10B981' : '#EF4444'} />
+                      ))}
+                    </Bar>
+                    <Line type="monotone" dataKey="macdLine" name="MACD" stroke="#38BDF8" dot={false} strokeWidth={1.3} isAnimationActive={false} />
+                    <Line type="monotone" dataKey="macdSignal" name="Signal" stroke="#F59E0B" dot={false} strokeWidth={1.3} isAnimationActive={false} />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            {/* Stoch RSI Sub-panel */}
+            <div className="pt-2 border-t border-slate-800/80">
+              <p className="text-[11px] font-medium text-slate-400 mb-1">Stoch RSI (14, 14, 3, 3)</p>
+              <div className="h-[108px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <ComposedChart data={chartData} margin={{ top: 2, right: 12, left: 0, bottom: 0 }}>
+                    <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" vertical={false} />
+                    <XAxis dataKey="shortDate" tick={{ fill: '#64748B', fontSize: 10 }} minTickGap={28} />
+                    <YAxis orientation="right" domain={[0, 100]} ticks={[20, 50, 80]} tick={{ fill: '#64748B', fontSize: 10 }} width={58} />
+                    <ReferenceLine y={20} stroke="#10B981" strokeDasharray="3 3" />
+                    <ReferenceLine y={80} stroke="#EF4444" strokeDasharray="3 3" />
+                    <Tooltip contentStyle={{ backgroundColor: '#0E1422', border: '1px solid #334155', fontSize: '11px' }} />
+                    <Line type="monotone" dataKey="stochK" name="%K" stroke="#38BDF8" dot={false} strokeWidth={1.4} isAnimationActive={false} />
+                    <Line type="monotone" dataKey="stochD" name="%D" stroke="#F59E0B" dot={false} strokeWidth={1.2} isAnimationActive={false} />
+                  </ComposedChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          </div>
+
+          {/* Data Quality & Corporate Actions Footer */}
+          {quality && (
+            <div className="p-5 rounded-xl bg-[#111827] border border-slate-800 grid grid-cols-1 md:grid-cols-2 gap-6">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">Dataset Integrity Diagnostics</h3>
+                <dl className="mt-3 grid grid-cols-2 gap-y-2 text-xs">
+                  <dt className="text-slate-400">Date Range</dt>
+                  <dd className="font-mono tabular-nums text-slate-200 text-right">
+                    {quality.startDate?.slice(0, 10)} – {quality.endDate?.slice(0, 10)}
+                  </dd>
+                  <dt className="text-slate-400">Cached Bars</dt>
+                  <dd className="font-mono tabular-nums text-slate-200 text-right">{quality.barCount.toLocaleString()}</dd>
+                  <dt className="text-slate-400">Missing Calendar Bars</dt>
+                  <dd className="font-mono tabular-nums text-slate-200 text-right">{quality.missingBars}</dd>
+                  <dt className="text-slate-400">Duplicate / Invalid OHLC</dt>
+                  <dd className="font-mono tabular-nums text-emerald-400 text-right">
+                    {quality.duplicateBars} / {quality.invalidOhlcBars}
+                  </dd>
+                </dl>
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">Warnings & Corporate Actions</h3>
+                <div className="mt-3 space-y-1.5 text-xs">
+                  {quality.warnings.length === 0 ? (
+                    <p className="text-emerald-400">All OHLCV integrity checks passed (high ≥ max(O,C), low ≤ min(O,C), volume ≥ 0).</p>
+                  ) : (
+                    quality.warnings.map((w, i) => (
+                      <p key={i} className="text-amber-300">• {w}</p>
+                    ))
+                  )}
+                  {(candlesQuery.data?.corporateActions ?? []).map((ca) => (
+                    <p key={ca.id} className="text-slate-400 font-mono">
+                      {ca.action_date} · {ca.action_type.toUpperCase()} ({ca.ratio}:1) — {ca.notes}
+                    </p>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

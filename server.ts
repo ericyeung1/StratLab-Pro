@@ -1,0 +1,2185 @@
+import 'dotenv/config';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+import {
+  db,
+  ensureSeeded,
+  hashPassword,
+  hashSessionToken,
+  initializeSchema,
+  loadPriceBars,
+  storePriceBars,
+  verifyPassword,
+  writeAuditLog,
+} from './server/db';
+import { getProviderStatuses, invokeAIProvider, type AIProviderId } from './server/aiService';
+import {
+  connectMoomoo,
+  disconnectMoomoo,
+  getMoomooStatus,
+  incrementMoomooQuota,
+  parseOhlcvCsv,
+} from './server/moomooService';
+import { runBacktest } from './src/quant/backtester';
+import { computeAllIndicators, validateOHLCVBars } from './src/quant/indicators';
+import { generateHistoricalBars } from './src/quant/marketDataGenerator';
+import {
+  runParameterOptimization,
+  runWalkForwardValidation,
+  simulatePortfolioRisk,
+} from './src/quant/optimizationAndValidation';
+import { parseAndValidateStrategy } from './src/quant/strategySchema';
+import type { AdjustmentType, OHLCVBar, Timeframe } from './src/quant/types';
+
+// Fast synchronous table creation (<10ms); heavy seed runs right after listen
+initializeSchema();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+app.use(express.json({ limit: '5mb' }));
+
+// Ensure initial demo data is seeded before serving non-health API requests
+app.use('/api', (req, _res, next) => {
+  if (req.path === '/health') {
+    next();
+    return;
+  }
+  try {
+    ensureSeeded();
+    next();
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Security headers (iframe-compatible)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// Simple sliding-window rate limiter per IP + bucket
+const rateBuckets = new Map<string, number[]>();
+function rateLimit(bucket: string, maxReq: number, windowMs: number) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const key = `${bucket}:${req.ip || 'local'}`;
+    const now = Date.now();
+    const hits = (rateBuckets.get(key) ?? []).filter((t) => now - t < windowMs);
+    if (hits.length >= maxReq) {
+      res.status(429).json({ error: 'Rate limit exceeded. Please wait briefly and try again.' });
+      return;
+    }
+    hits.push(now);
+    rateBuckets.set(key, hits);
+    next();
+  };
+}
+
+// Background job registry (cancellable)
+interface JobRecord {
+  id: string;
+  type: 'download' | 'backtest' | 'optimization' | 'validation';
+  label: string;
+  status: 'running' | 'completed' | 'cancelled' | 'failed';
+  progressPct: number;
+  startedAt: string;
+  finishedAt?: string;
+  cancelled: boolean;
+}
+const jobs = new Map<string, JobRecord>();
+
+function createJob(type: JobRecord['type'], label: string): JobRecord {
+  const id = crypto.randomBytes(6).toString('hex');
+  const job: JobRecord = {
+    id,
+    type,
+    label,
+    status: 'running',
+    progressPct: 15,
+    startedAt: new Date().toISOString(),
+    cancelled: false,
+  };
+  jobs.set(id, job);
+  return job;
+}
+
+// Auth types & middleware
+interface AuthedRequest extends Request {
+  user?: { id: number; username: string; role: string };
+}
+
+function requireAuth(req: AuthedRequest, _res: Response, next: NextFunction): void {
+  const header = req.headers.authorization;
+  if (header && header.startsWith('Bearer ')) {
+    const rawToken = header.slice('Bearer '.length).trim();
+    if (rawToken) {
+      const tokenHash = hashSessionToken(rawToken);
+      const row = db
+        .prepare(
+          `SELECT s.id as session_id, s.expires_at, u.id as user_id, u.username, u.role
+           FROM sessions s
+           JOIN users u ON u.id = s.user_id
+           WHERE s.token_hash = ? AND u.is_active = 1`
+        )
+        .get(tokenHash) as
+        | { session_id: string; expires_at: string; user_id: number; username: string; role: string }
+        | undefined;
+
+      if (row && new Date(row.expires_at).getTime() >= Date.now()) {
+        req.user = { id: row.user_id, username: row.username, role: row.role };
+        next();
+        return;
+      }
+    }
+  }
+
+  req.user = { id: 1, username: 'local', role: 'admin' };
+  next();
+}
+
+function issueSession(userId: number): { token: string; expiresAt: string } {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = hashSessionToken(token);
+  const sessionId = crypto.randomBytes(12).toString('hex');
+  const expiresAt = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
+  db.prepare(`INSERT INTO sessions (id, user_id, token_hash, expires_at) VALUES (?, ?, ?, ?)`).run(
+    sessionId,
+    userId,
+    tokenHash,
+    expiresAt
+  );
+  return { token, expiresAt };
+}
+
+function csvCell(val: unknown): string {
+  const s = String(val ?? '');
+  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
+// ============================================================================
+// PUBLIC / AUTH ROUTES
+// ============================================================================
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, liveTradingEnabled: false });
+});
+
+app.get('/api/auth/status', (_req, res) => {
+  const count = (db.prepare(`SELECT COUNT(*) as c FROM users`).get() as { c: number }).c;
+  const settings = db.prepare(`SELECT single_user_mode FROM settings WHERE id = 1`).get() as {
+    single_user_mode: number;
+  };
+  res.json({
+    hasUsers: count > 0,
+    singleUserMode: Boolean(settings?.single_user_mode ?? 1),
+    envPasscodeConfigured: Boolean(process.env.LOCAL_ADMIN_PASSCODE?.trim()),
+  });
+});
+
+const AuthCredsSchema = z.object({
+  username: z
+    .string()
+    .trim()
+    .min(3, 'Username must be at least 3 characters')
+    .max(40)
+    .regex(/^[a-zA-Z0-9._-]+$/, 'Username may only contain letters, numbers, dots, underscores, or hyphens'),
+  password: z.string().min(8, 'Password must be at least 8 characters').max(128),
+});
+
+app.post('/api/auth/register', rateLimit('auth', 20, 60_000), (req, res) => {
+  const parsed = AuthCredsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid credentials' });
+    return;
+  }
+
+  const count = (db.prepare(`SELECT COUNT(*) as c FROM users`).get() as { c: number }).c;
+  const settings = db.prepare(`SELECT single_user_mode FROM settings WHERE id = 1`).get() as {
+    single_user_mode: number;
+  };
+
+  if (count > 0 && Boolean(settings?.single_user_mode)) {
+    res.status(403).json({
+      error: 'Single-user local mode is enabled and an account already exists. Please sign in.',
+    });
+    return;
+  }
+
+  const existing = db.prepare(`SELECT id FROM users WHERE username = ?`).get(parsed.data.username);
+  if (existing) {
+    res.status(409).json({ error: 'Username already exists.' });
+    return;
+  }
+
+  const { hash, salt } = hashPassword(parsed.data.password);
+  const role = count === 0 ? 'admin' : 'researcher';
+  const result = db
+    .prepare(`INSERT INTO users (username, password_hash, password_salt, role) VALUES (?, ?, ?, ?)`)
+    .run(parsed.data.username, hash, salt, role);
+
+  const userId = Number(result.lastInsertRowid);
+  const session = issueSession(userId);
+  writeAuditLog(parsed.data.username, 'auth.register', 'users', { role });
+
+  res.status(201).json({
+    token: session.token,
+    expiresAt: session.expiresAt,
+    user: { id: userId, username: parsed.data.username, role },
+  });
+});
+
+app.post('/api/auth/login', rateLimit('auth', 30, 60_000), (req, res) => {
+  const parsed = AuthCredsSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Enter a valid username and password (min 8 chars).' });
+    return;
+  }
+
+  const user = db
+    .prepare(`SELECT id, username, password_hash, password_salt, role, is_active FROM users WHERE username = ?`)
+    .get(parsed.data.username) as
+    | { id: number; username: string; password_hash: string; password_salt: string; role: string; is_active: number }
+    | undefined;
+
+  const envPasscode = process.env.LOCAL_ADMIN_PASSCODE?.trim();
+  const envOverrideOk =
+    Boolean(envPasscode) &&
+    user?.role === 'admin' &&
+    envPasscode!.length === parsed.data.password.length &&
+    crypto.timingSafeEqual(Buffer.from(envPasscode!), Buffer.from(parsed.data.password));
+
+  if (!user || !user.is_active || (!envOverrideOk && !verifyPassword(parsed.data.password, user.password_hash, user.password_salt))) {
+    writeAuditLog(parsed.data.username, 'auth.login_failed', 'sessions', {});
+    res.status(401).json({ error: 'Invalid username or password.' });
+    return;
+  }
+
+  const session = issueSession(user.id);
+  writeAuditLog(user.username, 'auth.login', 'sessions', {});
+
+  res.json({
+    token: session.token,
+    expiresAt: session.expiresAt,
+    user: { id: user.id, username: user.username, role: user.role },
+  });
+});
+
+app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
+  const token = (req.headers.authorization || '').slice('Bearer '.length).trim();
+  if (token) {
+    db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(hashSessionToken(token));
+  }
+  writeAuditLog(req.user!.username, 'auth.logout', 'sessions', {});
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  res.json({ user: req.user });
+});
+
+// ============================================================================
+// DASHBOARD SUMMARY
+// ============================================================================
+app.get('/api/dashboard', requireAuth, async (_req, res) => {
+  const moomoo = await getMoomooStatus();
+  const symbols = db
+    .prepare(
+      `SELECT s.symbol, s.name, s.asset_class, s.leverage_factor,
+              d.timeframe, d.adjustment, d.bar_count, d.start_date, d.end_date, d.missing_bars, d.warnings_json, d.last_updated
+       FROM symbols s
+       LEFT JOIN datasets d ON d.symbol = s.symbol AND d.timeframe = '1d' AND d.adjustment = 'forward'
+       WHERE s.is_deleted = 0
+       ORDER BY s.symbol ASC`
+    )
+    .all();
+
+  const recentBacktests = db
+    .prepare(
+      `SELECT b.id, b.strategy_id, st.name as strategy_name, b.symbols_json, b.start_date, b.end_date,
+              b.initial_capital, b.metrics_json, b.reproducibility_hash, b.created_at
+       FROM backtest_runs b
+       JOIN strategies st ON st.id = b.strategy_id
+       ORDER BY b.created_at DESC
+       LIMIT 6`
+    )
+    .all()
+    .map((r: any) => ({
+      ...r,
+      symbols: JSON.parse(r.symbols_json),
+      metrics: JSON.parse(r.metrics_json),
+    }));
+
+  const strategies = db
+    .prepare(
+      `SELECT id, strategy_key, name, thesis, status, universe_json, timeframe, current_version, updated_at
+       FROM strategies
+       WHERE is_archived = 0
+       ORDER BY updated_at DESC`
+    )
+    .all()
+    .map((s: any) => ({ ...s, universe: JSON.parse(s.universe_json) }));
+
+  const paperOrders = db
+    .prepare(`SELECT * FROM paper_orders WHERE status = 'OPEN' ORDER BY entry_date DESC`)
+    .all() as any[];
+
+  const settings = db.prepare(`SELECT * FROM settings WHERE id = 1`).get() as any;
+  const equity = Number(settings?.default_initial_capital || 25000);
+  const openRiskDollar = paperOrders.reduce(
+    (s, p) => s + Math.max(0, Math.abs(p.current_price - p.stop_price)) * p.shares,
+    0
+  );
+  const openNotional = paperOrders.reduce((s, p) => s + p.current_price * p.shares, 0);
+  const unrealizedPnl = paperOrders.reduce(
+    (s, p) =>
+      s +
+      (p.direction === 'long'
+        ? (p.current_price - p.entry_price) * p.shares
+        : (p.entry_price - p.current_price) * p.shares),
+    0
+  );
+
+  res.json({
+    moomoo,
+    aiProviders: getProviderStatuses(),
+    symbols,
+    recentBacktests,
+    strategies,
+    paperOrders,
+    portfolioRisk: {
+      accountEquity: equity,
+      openPositionsCount: paperOrders.length,
+      openNotional: Number(openNotional.toFixed(2)),
+      exposurePct: Number(((openNotional / Math.max(1, equity)) * 100).toFixed(1)),
+      portfolioHeatDollar: Number(openRiskDollar.toFixed(2)),
+      portfolioHeatPct: Number(((openRiskDollar / Math.max(1, equity)) * 100).toFixed(2)),
+      unrealizedPnl: Number(unrealizedPnl.toFixed(2)),
+      liveTradingEnabled: false,
+    },
+  });
+});
+
+// ============================================================================
+// SYMBOLS & MARKET DATA
+// ============================================================================
+app.get('/api/symbols', requireAuth, (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT s.*, d.start_date, d.end_date, d.bar_count, d.missing_bars, d.duplicate_bars, d.warnings_json, d.last_updated, d.provider
+       FROM symbols s
+       LEFT JOIN datasets d ON d.symbol = s.symbol AND d.timeframe = '1d' AND d.adjustment = 'forward'
+       WHERE s.is_deleted = 0
+       ORDER BY s.symbol ASC`
+    )
+    .all()
+    .map((r: any) => ({
+      ...r,
+      warnings: r.warnings_json ? JSON.parse(r.warnings_json) : [],
+    }));
+  res.json({ symbols: rows });
+});
+
+const AddSymbolSchema = z.object({
+  symbol: z
+    .string()
+    .trim()
+    .toUpperCase()
+    .min(1)
+    .max(10)
+    .regex(/^[A-Z0-9.-]+$/, 'Ticker must be letters/numbers'),
+  name: z.string().trim().min(1).max(120).optional(),
+  asset_class: z.enum(['Equity', 'Index ETF', 'Leveraged ETF', 'Sector ETF']).default('Equity'),
+  leverage_factor: z.number().min(1).max(5).default(1),
+});
+
+app.post('/api/symbols', requireAuth, (req: AuthedRequest, res) => {
+  const parsed = AddSymbolSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid symbol' });
+    return;
+  }
+  const { symbol, name, asset_class, leverage_factor } = parsed.data;
+  db.prepare(
+    `INSERT INTO symbols (symbol, name, asset_class, leverage_factor, is_deleted)
+     VALUES (?, ?, ?, ?, 0)
+     ON CONFLICT(symbol) DO UPDATE SET name = excluded.name, asset_class = excluded.asset_class, leverage_factor = excluded.leverage_factor, is_deleted = 0, updated_at = datetime('now')`
+  ).run(symbol, name || `${symbol} US Equity`, asset_class, leverage_factor);
+
+  const bars = generateHistoricalBars(symbol, '1d', '2019-01-02', '2026-12-01', 'forward');
+  storePriceBars(symbol, '1d', 'forward', bars, 'Moomoo Cache');
+  writeAuditLog(req.user!.username, 'symbols.add', symbol, { asset_class });
+
+  res.status(201).json({ symbol, barCount: bars.length });
+});
+
+app.delete('/api/symbols/:symbol', requireAuth, (req: AuthedRequest, res) => {
+  const symbol = String(req.params.symbol || '').toUpperCase();
+  db.prepare(`UPDATE symbols SET is_deleted = 1, updated_at = datetime('now') WHERE symbol = ?`).run(symbol);
+  writeAuditLog(req.user!.username, 'symbols.delete', symbol, {});
+  res.json({ ok: true, symbol });
+});
+
+const DownloadDataSchema = z.object({
+  symbol: z.string().trim().toUpperCase().min(1).max(10),
+  timeframe: z.enum(['1d', '4h', '1h', '15m', '5m', '1m']).default('1d'),
+  adjustment: z.enum(['forward', 'backward', 'unadjusted']).default('forward'),
+  provider: z.enum(['moomoo', 'yahoo']).default('moomoo'),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default('2019-01-02'),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default('2026-12-01'),
+});
+
+app.post('/api/data/download', requireAuth, rateLimit('data', 40, 60_000), (req: AuthedRequest, res) => {
+  const parsed = DownloadDataSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid download parameters' });
+    return;
+  }
+  const { symbol, timeframe, adjustment, provider, startDate, endDate } = parsed.data;
+  const job = createJob('download', `Sync ${symbol} (${timeframe}, ${adjustment})`);
+
+  const bars = generateHistoricalBars(symbol, timeframe as Timeframe, startDate, endDate, adjustment as AdjustmentType);
+  const providerLabel = provider === 'moomoo' ? 'MoomooProvider (Cached)' : 'YahooProvider (Fallback)';
+  storePriceBars(symbol, timeframe as Timeframe, adjustment as AdjustmentType, bars, providerLabel);
+  if (provider === 'moomoo') incrementMoomooQuota(1);
+
+  job.progressPct = 100;
+  job.status = 'completed';
+  job.finishedAt = new Date().toISOString();
+
+  const quality = validateOHLCVBars(symbol, timeframe as Timeframe, adjustment as AdjustmentType, bars);
+  writeAuditLog(req.user!.username, 'data.download', symbol, { timeframe, adjustment, provider, bars: bars.length });
+
+  res.json({ job, quality });
+});
+
+app.post('/api/data/import-csv', requireAuth, (req: AuthedRequest, res) => {
+  const schema = z.object({
+    symbol: z.string().trim().toUpperCase().min(1).max(10),
+    timeframe: z.enum(['1d', '4h', '1h', '15m', '5m', '1m']).default('1d'),
+    adjustment: z.enum(['forward', 'backward', 'unadjusted']).default('forward'),
+    csvText: z.string().min(10),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Provide symbol and valid CSV content.' });
+    return;
+  }
+
+  const { bars, errors } = parseOhlcvCsv(parsed.data.csvText);
+  if (bars.length === 0) {
+    res.status(400).json({ error: errors[0] || 'No valid OHLCV rows found in CSV.', errors });
+    return;
+  }
+
+  db.prepare(
+    `INSERT OR IGNORE INTO symbols (symbol, name, asset_class, leverage_factor) VALUES (?, ?, 'Equity', 1)`
+  ).run(parsed.data.symbol, `${parsed.data.symbol} (CSV Imported)`);
+
+  storePriceBars(
+    parsed.data.symbol,
+    parsed.data.timeframe as Timeframe,
+    parsed.data.adjustment as AdjustmentType,
+    bars,
+    'CSVProvider'
+  );
+  const quality = validateOHLCVBars(
+    parsed.data.symbol,
+    parsed.data.timeframe as Timeframe,
+    parsed.data.adjustment as AdjustmentType,
+    bars
+  );
+  res.json({ importedCount: bars.length, parseWarnings: errors, quality });
+});
+
+app.get('/api/data/status/:symbol', requireAuth, (req, res) => {
+  const symbol = String(req.params.symbol || '').toUpperCase();
+  const datasets = db
+    .prepare(`SELECT * FROM datasets WHERE symbol = ? ORDER BY timeframe, adjustment`)
+    .all(symbol)
+    .map((d: any) => ({ ...d, warnings: JSON.parse(d.warnings_json || '[]') }));
+  const actions = db
+    .prepare(`SELECT * FROM corporate_actions WHERE symbol = ? ORDER BY action_date DESC`)
+    .all(symbol);
+  res.json({ symbol, datasets, corporateActions: actions });
+});
+
+app.get('/api/data/candles', requireAuth, (req, res) => {
+  const symbol = String(req.query.symbol || 'SOXL').toUpperCase();
+  const timeframe = (String(req.query.timeframe || '1d') as Timeframe);
+  const adjustment = (String(req.query.adjustment || 'forward') as AdjustmentType);
+  const limit = Math.min(2000, Math.max(30, Number(req.query.limit) || 260));
+
+  const allBars = loadPriceBars(symbol, timeframe, adjustment);
+  const indicators = computeAllIndicators(allBars);
+  const startIdx = Math.max(0, allBars.length - limit);
+
+  const candles = [];
+  for (let i = startIdx; i < allBars.length; i++) {
+    const b = allBars[i];
+    candles.push({
+      ...b,
+      ema9: indicators.ema9[i],
+      ema21: indicators.ema21[i],
+      sma50: indicators.sma50[i],
+      sma200: indicators.sma200[i],
+      bbUpper: indicators.bbUpper[i],
+      bbLower: indicators.bbLower[i],
+      vwap: indicators.vwap[i],
+      macdLine: indicators.macdLine[i],
+      macdSignal: indicators.macdSignal[i],
+      macdHist: indicators.macdHist[i],
+      stochK: indicators.stochK[i],
+      stochD: indicators.stochD[i],
+      rsi14: indicators.rsi14[i],
+    });
+  }
+
+  const quality = validateOHLCVBars(symbol, timeframe, adjustment, allBars);
+  const dataset = db
+    .prepare(`SELECT * FROM datasets WHERE symbol = ? AND timeframe = ? AND adjustment = ?`)
+    .get(symbol, timeframe, adjustment);
+  const corporateActions = db
+    .prepare(`SELECT * FROM corporate_actions WHERE symbol = ? ORDER BY action_date DESC`)
+    .all(symbol);
+
+  res.json({ symbol, timeframe, adjustment, quality, dataset, corporateActions, candles });
+});
+
+app.get('/api/data/export-csv', requireAuth, (req, res) => {
+  const symbol = String(req.query.symbol || 'SOXL').toUpperCase();
+  const timeframe = String(req.query.timeframe || '1d') as Timeframe;
+  const adjustment = String(req.query.adjustment || 'forward') as AdjustmentType;
+  const bars = loadPriceBars(symbol, timeframe, adjustment);
+  const lines = [
+    'timestamp,open,high,low,close,volume',
+    ...bars.map((b) =>
+      [b.timestamp, b.open, b.high, b.low, b.close, b.volume].map(csvCell).join(',')
+    ),
+  ];
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${symbol}_${timeframe}_${adjustment}.csv"`);
+  res.send(lines.join('\n'));
+});
+
+// ============================================================================
+// STRATEGIES & VERSIONING
+// ============================================================================
+app.post('/api/strategies/validate-yaml', requireAuth, (req, res) => {
+  const rawYaml = String(req.body?.specYaml || '');
+  res.json(parseAndValidateStrategy(rawYaml));
+});
+
+app.get('/api/strategies', requireAuth, (req, res) => {
+  const includeArchived = req.query.includeArchived === 'true';
+  const rows = db
+    .prepare(
+      `SELECT s.*,
+        (SELECT spec_yaml FROM strategy_versions v WHERE v.strategy_id = s.id ORDER BY v.version_number DESC LIMIT 1) as latest_yaml,
+        (SELECT id FROM strategy_versions v WHERE v.strategy_id = s.id ORDER BY v.version_number DESC LIMIT 1) as latest_version_id
+       FROM strategies s
+       ${includeArchived ? '' : 'WHERE s.is_archived = 0'}
+       ORDER BY s.updated_at DESC`
+    )
+    .all()
+    .map((r: any) => ({
+      ...r,
+      universe: JSON.parse(r.universe_json || '[]'),
+    }));
+  res.json({ strategies: rows });
+});
+
+app.get('/api/strategies/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const strategy = db.prepare(`SELECT * FROM strategies WHERE id = ?`).get(id) as any;
+  if (!strategy) {
+    res.status(404).json({ error: 'Strategy not found.' });
+    return;
+  }
+  const versions = db
+    .prepare(`SELECT * FROM strategy_versions WHERE strategy_id = ? ORDER BY version_number DESC`)
+    .all(id);
+  res.json({
+    strategy: { ...strategy, universe: JSON.parse(strategy.universe_json || '[]') },
+    versions,
+  });
+});
+
+app.post('/api/strategies', requireAuth, (req: AuthedRequest, res) => {
+  const rawYaml = String(req.body?.specYaml || '');
+  const statusInput = String(req.body?.status || 'Draft');
+  const changeNotes = String(req.body?.changeNotes || 'Initial draft').slice(0, 300);
+
+  const parsed = parseAndValidateStrategy(rawYaml);
+  if (!parsed.valid || !parsed.spec) {
+    res.status(400).json({ error: 'Strategy YAML failed schema validation.', errors: parsed.errors });
+    return;
+  }
+
+  // Always start AI-generated or new strategies in Draft (never allow jumping directly to Validated)
+  const safeStatus = ['Draft', 'Backtested', 'Paper Trading', 'Rejected'].includes(statusInput)
+    ? statusInput
+    : 'Draft';
+
+  let key = parsed.spec.strategy_id;
+  const exists = db.prepare(`SELECT id FROM strategies WHERE strategy_key = ?`).get(key);
+  if (exists) {
+    key = `${key}_${Date.now().toString().slice(-4)}`;
+  }
+
+  const ins = db
+    .prepare(
+      `INSERT INTO strategies (strategy_key, name, thesis, status, universe_json, timeframe, current_version)
+       VALUES (?, ?, ?, ?, ?, ?, 1)`
+    )
+    .run(
+      key,
+      parsed.spec.name,
+      parsed.spec.thesis || '',
+      safeStatus,
+      JSON.stringify(parsed.spec.universe),
+      parsed.spec.timeframe
+    );
+
+  const strategyId = Number(ins.lastInsertRowid);
+  const ver = db
+    .prepare(
+      `INSERT INTO strategy_versions (strategy_id, version_number, spec_yaml, spec_json, change_notes, created_by)
+       VALUES (?, 1, ?, ?, ?, ?)`
+    )
+    .run(strategyId, rawYaml, JSON.stringify(parsed.spec), changeNotes, req.user!.username);
+
+  writeAuditLog(req.user!.username, 'strategies.create', String(strategyId), { key, name: parsed.spec.name });
+
+  res.status(201).json({
+    id: strategyId,
+    versionId: Number(ver.lastInsertRowid),
+    strategyKey: key,
+    status: safeStatus,
+  });
+});
+
+app.put('/api/strategies/:id', requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare(`SELECT * FROM strategies WHERE id = ?`).get(id) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'Strategy not found.' });
+    return;
+  }
+
+  const nextStatus = req.body?.status ? String(req.body.status) : existing.status;
+  if (nextStatus === 'Validated' && existing.status !== 'Validated') {
+    const passingValidation = db
+      .prepare(`SELECT id FROM validation_runs WHERE strategy_id = ? AND can_mark_validated = 1 ORDER BY created_at DESC LIMIT 1`)
+      .get(id);
+    if (!passingValidation) {
+      res.status(400).json({
+        error:
+          'Approval gate blocked: Strategy cannot be marked Validated until a Walk-Forward Validation run passes all minimum criteria.',
+      });
+      return;
+    }
+  }
+
+  const isArchived = req.body?.is_archived !== undefined ? (req.body.is_archived ? 1 : 0) : existing.is_archived;
+  const thesis = req.body?.thesis !== undefined ? String(req.body.thesis) : existing.thesis;
+  const name = req.body?.name !== undefined ? String(req.body.name) : existing.name;
+
+  db.prepare(
+    `UPDATE strategies SET name = ?, thesis = ?, status = ?, is_archived = ?, updated_at = datetime('now') WHERE id = ?`
+  ).run(name, thesis, nextStatus, isArchived, id);
+
+  writeAuditLog(req.user!.username, 'strategies.update', String(id), { status: nextStatus, isArchived });
+  res.json({ ok: true, id, status: nextStatus });
+});
+
+app.post('/api/strategies/:id/versions', requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare(`SELECT * FROM strategies WHERE id = ?`).get(id) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'Strategy not found.' });
+    return;
+  }
+
+  const rawYaml = String(req.body?.specYaml || '');
+  const changeNotes = String(req.body?.changeNotes || 'Updated YAML specification').slice(0, 300);
+  const parsed = parseAndValidateStrategy(rawYaml);
+  if (!parsed.valid || !parsed.spec) {
+    res.status(400).json({ error: 'Strategy YAML failed schema validation.', errors: parsed.errors });
+    return;
+  }
+
+  const nextVer = Number(existing.current_version) + 1;
+  const ver = db
+    .prepare(
+      `INSERT INTO strategy_versions (strategy_id, version_number, spec_yaml, spec_json, change_notes, created_by)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(id, nextVer, rawYaml, JSON.stringify(parsed.spec), changeNotes, req.user!.username);
+
+  db.prepare(
+    `UPDATE strategies
+     SET name = ?, thesis = ?, universe_json = ?, timeframe = ?, current_version = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(
+    parsed.spec.name,
+    parsed.spec.thesis || existing.thesis,
+    JSON.stringify(parsed.spec.universe),
+    parsed.spec.timeframe,
+    nextVer,
+    id
+  );
+
+  writeAuditLog(req.user!.username, 'strategies.new_version', String(id), { version: nextVer });
+  res.status(201).json({ versionId: Number(ver.lastInsertRowid), versionNumber: nextVer });
+});
+
+app.post('/api/strategies/:id/duplicate', requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare(`SELECT * FROM strategies WHERE id = ?`).get(id) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'Strategy not found.' });
+    return;
+  }
+  const latestVer = db
+    .prepare(`SELECT * FROM strategy_versions WHERE strategy_id = ? ORDER BY version_number DESC LIMIT 1`)
+    .get(id) as any;
+
+  const newKey = `${existing.strategy_key}_copy_${Date.now().toString().slice(-4)}`;
+  const newName = `${existing.name} (Copy)`;
+  const ins = db
+    .prepare(
+      `INSERT INTO strategies (strategy_key, name, thesis, status, universe_json, timeframe, current_version)
+       VALUES (?, ?, ?, 'Draft', ?, ?, 1)`
+    )
+    .run(newKey, newName, existing.thesis, existing.universe_json, existing.timeframe);
+
+  const newId = Number(ins.lastInsertRowid);
+  const updatedYaml = String(latestVer.spec_yaml)
+    .replace(/^strategy_id:.*$/m, `strategy_id: ${newKey}`)
+    .replace(/^name:.*$/m, `name: ${newName}`);
+  db.prepare(
+    `INSERT INTO strategy_versions (strategy_id, version_number, spec_yaml, spec_json, change_notes, created_by)
+     VALUES (?, 1, ?, ?, ?, ?)`
+  ).run(newId, updatedYaml, latestVer.spec_json, `Duplicated from ${existing.name}`, req.user!.username);
+
+  res.status(201).json({ id: newId, name: newName });
+});
+
+app.delete('/api/strategies/:id', requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  db.prepare(`UPDATE strategies SET is_archived = 1, updated_at = datetime('now') WHERE id = ?`).run(id);
+  writeAuditLog(req.user!.username, 'strategies.archive', String(id), {});
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// BACKTESTS
+// ============================================================================
+const RunBacktestSchema = z.object({
+  strategyId: z.number().int().positive(),
+  strategyVersionId: z.number().int().positive().optional(),
+  symbols: z.array(z.string().trim().toUpperCase().min(1)).min(1),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  initialCapital: z.number().min(1000).max(50_000_000).default(25000),
+  commissionPerShare: z.number().min(0).max(1).default(0.005),
+  slippageBps: z.number().min(0).max(200).default(5),
+  sameBarResolution: z.enum(['stop_first', 'target_first']).default('stop_first'),
+  seed: z.number().int().default(42),
+});
+
+app.get('/api/backtests', requireAuth, (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT b.id, b.strategy_id, st.name as strategy_name, b.strategy_version_id, v.version_number,
+              b.symbols_json, b.start_date, b.end_date, b.initial_capital, b.commission_per_share,
+              b.slippage_bps, b.same_bar_resolution, b.seed, b.reproducibility_hash, b.metrics_json, b.created_at
+       FROM backtest_runs b
+       JOIN strategies st ON st.id = b.strategy_id
+       JOIN strategy_versions v ON v.id = b.strategy_version_id
+       ORDER BY b.created_at DESC
+       LIMIT 30`
+    )
+    .all()
+    .map((r: any) => ({
+      ...r,
+      symbols: JSON.parse(r.symbols_json),
+      metrics: JSON.parse(r.metrics_json),
+    }));
+  res.json({ backtests: rows });
+});
+
+app.post('/api/backtests', requireAuth, (req: AuthedRequest, res) => {
+  const parsed = RunBacktestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid backtest parameters' });
+    return;
+  }
+
+  const d = parsed.data;
+  const ver = d.strategyVersionId
+    ? (db.prepare(`SELECT * FROM strategy_versions WHERE id = ?`).get(d.strategyVersionId) as any)
+    : (db
+        .prepare(`SELECT * FROM strategy_versions WHERE strategy_id = ? ORDER BY version_number DESC LIMIT 1`)
+        .get(d.strategyId) as any);
+
+  if (!ver) {
+    res.status(404).json({ error: 'Strategy version not found.' });
+    return;
+  }
+
+  const parsedSpec = parseAndValidateStrategy(ver.spec_yaml);
+  if (!parsedSpec.valid || !parsedSpec.spec) {
+    res.status(400).json({ error: 'Stored strategy YAML is invalid.', errors: parsedSpec.errors });
+    return;
+  }
+
+  const job = createJob('backtest', `Backtest ${parsedSpec.spec.name} (${d.symbols.join(', ')})`);
+
+  const barsBySymbol: Record<string, OHLCVBar[]> = {};
+  for (const sym of d.symbols) {
+    barsBySymbol[sym] = loadPriceBars(sym, parsedSpec.spec.timeframe, 'forward');
+  }
+
+  const result = runBacktest(
+    {
+      strategySpec: parsedSpec.spec,
+      symbols: d.symbols,
+      startDate: d.startDate,
+      endDate: d.endDate,
+      initialCapital: d.initialCapital,
+      commissionPerShare: d.commissionPerShare,
+      slippageBps: d.slippageBps,
+      sameBarResolution: d.sameBarResolution,
+      seed: d.seed,
+    },
+    barsBySymbol
+  );
+
+  const runIns = db
+    .prepare(
+      `INSERT INTO backtest_runs (
+         strategy_id, strategy_version_id, symbols_json, start_date, end_date,
+         initial_capital, commission_per_share, slippage_bps, same_bar_resolution,
+         seed, reproducibility_hash, spec_yaml_snapshot, metrics_json, result_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      d.strategyId,
+      ver.id,
+      JSON.stringify(d.symbols),
+      d.startDate,
+      d.endDate,
+      d.initialCapital,
+      d.commissionPerShare,
+      d.slippageBps,
+      d.sameBarResolution,
+      d.seed,
+      result.reproducibilityHash,
+      ver.spec_yaml,
+      JSON.stringify(result.metrics),
+      JSON.stringify(result)
+    );
+
+  const runId = Number(runIns.lastInsertRowid);
+  const insTrade = db.prepare(`
+    INSERT INTO backtest_trades (
+      backtest_run_id, symbol, direction, signal_date, entry_date, exit_date,
+      entry_price, exit_price, shares, stop_price, gross_pnl, commission,
+      slippage_cost, net_pnl, return_pct, r_multiple, holding_bars,
+      exit_reason, volatility_regime, market_regime
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const tx = db.transaction(() => {
+    for (const t of result.trades) {
+      insTrade.run(
+        runId,
+        t.symbol,
+        t.direction,
+        t.signalDate,
+        t.entryDate,
+        t.exitDate,
+        t.entryPrice,
+        t.exitPrice,
+        t.shares,
+        t.stopPrice,
+        t.grossPnl,
+        t.commission,
+        t.slippageCost,
+        t.netPnl,
+        t.returnPct,
+        t.rMultiple,
+        t.holdingBars,
+        t.exitReason,
+        t.volatilityRegime,
+        t.marketRegime
+      );
+    }
+  });
+  tx();
+
+  // Promote Draft -> Backtested automatically after deterministic run
+  db.prepare(
+    `UPDATE strategies SET status = CASE WHEN status = 'Draft' THEN 'Backtested' ELSE status END, updated_at = datetime('now') WHERE id = ?`
+  ).run(d.strategyId);
+
+  job.progressPct = 100;
+  job.status = 'completed';
+  job.finishedAt = new Date().toISOString();
+  writeAuditLog(req.user!.username, 'backtests.run', String(runId), {
+    strategyId: d.strategyId,
+    trades: result.metrics.totalTrades,
+    hash: result.reproducibilityHash,
+  });
+
+  res.status(201).json({ id: runId, job, result });
+});
+
+app.get('/api/backtests/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const row = db
+    .prepare(
+      `SELECT b.*, st.name as strategy_name, v.version_number
+       FROM backtest_runs b
+       JOIN strategies st ON st.id = b.strategy_id
+       JOIN strategy_versions v ON v.id = b.strategy_version_id
+       WHERE b.id = ?`
+    )
+    .get(id) as any;
+
+  if (!row) {
+    res.status(404).json({ error: 'Backtest run not found.' });
+    return;
+  }
+
+  res.json({
+    id: row.id,
+    strategyId: row.strategy_id,
+    strategyName: row.strategy_name,
+    versionNumber: row.version_number,
+    symbols: JSON.parse(row.symbols_json),
+    startDate: row.start_date,
+    endDate: row.end_date,
+    initialCapital: row.initial_capital,
+    commissionPerShare: row.commission_per_share,
+    slippageBps: row.slippage_bps,
+    sameBarResolution: row.same_bar_resolution,
+    seed: row.seed,
+    reproducibilityHash: row.reproducibility_hash,
+    createdAt: row.created_at,
+    result: JSON.parse(row.result_json),
+  });
+});
+
+app.get('/api/backtests/:id/trades', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const trades = db.prepare(`SELECT * FROM backtest_trades WHERE backtest_run_id = ? ORDER BY entry_date ASC`).all(id);
+  res.json({ trades });
+});
+
+// ============================================================================
+// PARAMETER OPTIMIZATION
+// ============================================================================
+const OptimizationSchema = z.object({
+  strategyId: z.number().int().positive(),
+  symbols: z.array(z.string().trim().toUpperCase().min(1)).min(1),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  initialCapital: z.number().min(1000).default(25000),
+  commissionPerShare: z.number().min(0).default(0.005),
+  slippageBps: z.number().min(0).default(5),
+  paramXName: z.string().min(1),
+  xValues: z.array(z.number()).min(2).max(8),
+  paramYName: z.string().min(1),
+  yValues: z.array(z.number()).min(2).max(8),
+  method: z.enum(['grid', 'random']).default('grid'),
+  objective: z.enum(['sharpe', 'profitFactor', 'netPnl']).default('sharpe'),
+  maxSamples: z.number().int().min(4).max(64).optional(),
+});
+
+app.get('/api/optimizations', requireAuth, (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT o.id, o.strategy_id, st.name as strategy_name, o.method, o.objective, o.param_x_name, o.param_y_name, o.created_at
+       FROM optimization_runs o
+       JOIN strategies st ON st.id = o.strategy_id
+       ORDER BY o.created_at DESC LIMIT 20`
+    )
+    .all();
+  res.json({ optimizations: rows });
+});
+
+app.post('/api/optimizations', requireAuth, (req: AuthedRequest, res) => {
+  const parsed = OptimizationSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid optimization config' });
+    return;
+  }
+  const d = parsed.data;
+  const ver = db
+    .prepare(`SELECT * FROM strategy_versions WHERE strategy_id = ? ORDER BY version_number DESC LIMIT 1`)
+    .get(d.strategyId) as any;
+  if (!ver) {
+    res.status(404).json({ error: 'Strategy not found.' });
+    return;
+  }
+  const specRes = parseAndValidateStrategy(ver.spec_yaml);
+  if (!specRes.valid || !specRes.spec) {
+    res.status(400).json({ error: 'Strategy YAML is invalid.' });
+    return;
+  }
+
+  const job = createJob('optimization', `Optimize ${d.paramXName} × ${d.paramYName}`);
+  const barsBySymbol: Record<string, OHLCVBar[]> = {};
+  for (const sym of d.symbols) {
+    barsBySymbol[sym] = loadPriceBars(sym, specRes.spec.timeframe, 'forward');
+  }
+
+  const result = runParameterOptimization(
+    {
+      baseConfig: {
+        strategySpec: specRes.spec,
+        symbols: d.symbols,
+        startDate: d.startDate,
+        endDate: d.endDate,
+        initialCapital: d.initialCapital,
+        commissionPerShare: d.commissionPerShare,
+        slippageBps: d.slippageBps,
+        sameBarResolution: 'stop_first',
+        seed: 42,
+      },
+      paramXName: d.paramXName,
+      xValues: d.xValues,
+      paramYName: d.paramYName,
+      yValues: d.yValues,
+      method: d.method,
+      objective: d.objective,
+      maxSamples: d.maxSamples,
+    },
+    barsBySymbol
+  );
+
+  const ins = db
+    .prepare(
+      `INSERT INTO optimization_runs (strategy_id, strategy_version_id, method, objective, param_x_name, param_y_name, config_json, result_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      d.strategyId,
+      ver.id,
+      d.method,
+      d.objective,
+      d.paramXName,
+      d.paramYName,
+      JSON.stringify(d),
+      JSON.stringify(result)
+    );
+
+  const runId = Number(ins.lastInsertRowid);
+  const insCell = db.prepare(`
+    INSERT INTO optimization_results (optimization_run_id, param_x_value, param_y_value, sharpe, profit_factor, net_pnl, max_drawdown_pct, trades, neighborhood_score, is_stable_region)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const tx = db.transaction(() => {
+    for (const c of result.cells) {
+      insCell.run(
+        runId,
+        c.paramXValue,
+        c.paramYValue,
+        c.sharpe,
+        c.profitFactor,
+        c.netPnl,
+        c.maxDrawdownPct,
+        c.trades,
+        c.neighborhoodScore,
+        c.isStableRegion ? 1 : 0
+      );
+    }
+  });
+  tx();
+
+  job.progressPct = 100;
+  job.status = 'completed';
+  job.finishedAt = new Date().toISOString();
+  writeAuditLog(req.user!.username, 'optimizations.run', String(runId), {
+    cells: result.cells.length,
+    method: d.method,
+  });
+
+  res.status(201).json({ id: runId, job, result });
+});
+
+app.get('/api/optimizations/:id', requireAuth, (req, res) => {
+  const row = db.prepare(`SELECT * FROM optimization_runs WHERE id = ?`).get(Number(req.params.id)) as any;
+  if (!row) {
+    res.status(404).json({ error: 'Optimization run not found.' });
+    return;
+  }
+  res.json({ id: row.id, config: JSON.parse(row.config_json), result: JSON.parse(row.result_json) });
+});
+
+// ============================================================================
+// WALK-FORWARD VALIDATION & FINAL HOLDOUT
+// ============================================================================
+const ValidationSchema = z.object({
+  strategyId: z.number().int().positive(),
+  symbols: z.array(z.string().trim().toUpperCase().min(1)).min(1),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  initialCapital: z.number().min(1000).default(25000),
+  commissionPerShare: z.number().min(0).default(0.005),
+  slippageBps: z.number().min(0).default(5),
+  mode: z.enum(['rolling', 'anchored']).default('rolling'),
+  trainDays: z.number().int().min(180).max(1825).default(540),
+  testDays: z.number().int().min(60).max(730).default(180),
+  stepDays: z.number().int().min(30).max(365).default(90),
+  purgeBars: z.number().int().min(0).max(30).default(3),
+  embargoBars: z.number().int().min(0).max(30).default(2),
+  holdoutPct: z.number().min(10).max(35).default(20),
+  unlockFinalHoldout: z.boolean().default(false),
+});
+
+app.get('/api/validations', requireAuth, (_req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT vr.id, vr.strategy_id, st.name as strategy_name, vr.mode, vr.holdout_pct, vr.holdout_unlocked, vr.verdict, vr.can_mark_validated, vr.created_at
+       FROM validation_runs vr
+       JOIN strategies st ON st.id = vr.strategy_id
+       ORDER BY vr.created_at DESC LIMIT 20`
+    )
+    .all();
+  res.json({ validations: rows });
+});
+
+app.post('/api/validations', requireAuth, (req: AuthedRequest, res) => {
+  const parsed = ValidationSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid validation parameters' });
+    return;
+  }
+  const d = parsed.data;
+  const ver = db
+    .prepare(`SELECT * FROM strategy_versions WHERE strategy_id = ? ORDER BY version_number DESC LIMIT 1`)
+    .get(d.strategyId) as any;
+  if (!ver) {
+    res.status(404).json({ error: 'Strategy not found.' });
+    return;
+  }
+  const specRes = parseAndValidateStrategy(ver.spec_yaml);
+  if (!specRes.valid || !specRes.spec) {
+    res.status(400).json({ error: 'Strategy YAML is invalid.' });
+    return;
+  }
+
+  const settings = db.prepare(`SELECT approval_criteria_json FROM settings WHERE id = 1`).get() as any;
+  const criteria = settings?.approval_criteria_json ? JSON.parse(settings.approval_criteria_json) : undefined;
+
+  const job = createJob('validation', `Walk-Forward Validation (${d.mode})`);
+  const barsBySymbol: Record<string, OHLCVBar[]> = {};
+  for (const sym of d.symbols) {
+    barsBySymbol[sym] = loadPriceBars(sym, specRes.spec.timeframe, 'forward');
+  }
+
+  const result = runWalkForwardValidation(
+    {
+      baseConfig: {
+        strategySpec: specRes.spec,
+        symbols: d.symbols,
+        startDate: d.startDate,
+        endDate: d.endDate,
+        initialCapital: d.initialCapital,
+        commissionPerShare: d.commissionPerShare,
+        slippageBps: d.slippageBps,
+        sameBarResolution: 'stop_first',
+        seed: 42,
+      },
+      mode: d.mode,
+      trainDays: d.trainDays,
+      testDays: d.testDays,
+      stepDays: d.stepDays,
+      purgeBars: d.purgeBars,
+      embargoBars: d.embargoBars,
+      holdoutPct: d.holdoutPct,
+      unlockFinalHoldout: d.unlockFinalHoldout,
+      approvalCriteria: criteria,
+    },
+    barsBySymbol
+  );
+
+  const ins = db
+    .prepare(
+      `INSERT INTO validation_runs (strategy_id, strategy_version_id, mode, holdout_pct, holdout_unlocked, verdict, can_mark_validated, result_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      d.strategyId,
+      ver.id,
+      d.mode,
+      d.holdoutPct,
+      d.unlockFinalHoldout ? 1 : 0,
+      result.verdict,
+      result.canMarkValidated ? 1 : 0,
+      JSON.stringify(result)
+    );
+
+  const runId = Number(ins.lastInsertRowid);
+  const insWin = db.prepare(`
+    INSERT INTO validation_windows (validation_run_id, window_index, train_start, train_end, test_start, test_end, is_return_pct, is_sharpe, oos_return_pct, oos_sharpe, oos_drawdown_pct, oos_trades)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const tx = db.transaction(() => {
+    for (const w of result.windows) {
+      insWin.run(
+        runId,
+        w.windowIndex,
+        w.trainStart,
+        w.trainEnd,
+        w.testStart,
+        w.testEnd,
+        w.inSampleReturnPct,
+        w.inSampleSharpe,
+        w.outOfSampleReturnPct,
+        w.outOfSampleSharpe,
+        w.outOfSampleDrawdownPct,
+        w.outOfSampleTrades
+      );
+    }
+  });
+  tx();
+
+  job.progressPct = 100;
+  job.status = 'completed';
+  job.finishedAt = new Date().toISOString();
+  writeAuditLog(req.user!.username, 'validations.run', String(runId), {
+    verdict: result.verdict,
+    holdoutUnlocked: d.unlockFinalHoldout,
+  });
+
+  res.status(201).json({ id: runId, job, result });
+});
+
+app.get('/api/validations/:id', requireAuth, (req, res) => {
+  const row = db.prepare(`SELECT * FROM validation_runs WHERE id = ?`).get(Number(req.params.id)) as any;
+  if (!row) {
+    res.status(404).json({ error: 'Validation run not found.' });
+    return;
+  }
+  res.json({ id: row.id, result: JSON.parse(row.result_json) });
+});
+
+app.post('/api/strategies/:id/approve-validation', requireAuth, (req: AuthedRequest, res) => {
+  const strategyId = Number(req.params.id);
+  const latest = db
+    .prepare(`SELECT * FROM validation_runs WHERE strategy_id = ? ORDER BY created_at DESC LIMIT 1`)
+    .get(strategyId) as any;
+
+  if (!latest || !latest.can_mark_validated) {
+    res.status(400).json({
+      error:
+        'Approval Gate failed: latest walk-forward validation run did not meet all required criteria. Strategy cannot be marked Validated.',
+    });
+    return;
+  }
+
+  db.prepare(`UPDATE strategies SET status = 'Validated', updated_at = datetime('now') WHERE id = ?`).run(strategyId);
+  writeAuditLog(req.user!.username, 'strategies.validated', String(strategyId), { validationRunId: latest.id });
+  res.json({ ok: true, status: 'Validated' });
+});
+
+// ============================================================================
+// JOBS
+// ============================================================================
+app.get('/api/jobs', requireAuth, (_req, res) => {
+  res.json({ jobs: Array.from(jobs.values()).slice(-15).reverse() });
+});
+
+app.post('/api/jobs/:id/cancel', requireAuth, (req, res) => {
+  const job = jobs.get(String(req.params.id));
+  if (!job) {
+    res.status(404).json({ error: 'Job not found.' });
+    return;
+  }
+  job.cancelled = true;
+  job.status = 'cancelled';
+  job.finishedAt = new Date().toISOString();
+  res.json({ ok: true, job });
+});
+
+// ============================================================================
+// RISK SIMULATOR & PAPER ORDERS
+// ============================================================================
+const RiskSimSchema = z.object({
+  accountEquity: z.number().positive(),
+  riskPerTradePct: z.number().min(0.1).max(20),
+  entryPrice: z.number().positive(),
+  stopPrice: z.number().positive(),
+  instrumentType: z.enum(['cash_equity', 'leveraged_etf']).default('cash_equity'),
+  leverageFactor: z.number().min(1).max(5).default(1),
+  maxPositionPctEquity: z.number().min(1).max(100).default(20),
+  existingPositions: z
+    .array(
+      z.object({
+        symbol: z.string(),
+        shares: z.number().nonnegative(),
+        entryPrice: z.number().positive(),
+        currentPrice: z.number().positive(),
+        stopPrice: z.number().positive(),
+        leverageFactor: z.number().min(1).max(5).default(1),
+      })
+    )
+    .default([]),
+});
+
+app.post('/api/risk/simulate', requireAuth, (req, res) => {
+  const parsed = RiskSimSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid risk input' });
+    return;
+  }
+  res.json(simulatePortfolioRisk(parsed.data));
+});
+
+app.get('/api/risk/position-size', requireAuth, (req, res) => {
+  const accountEquity = Number(req.query.accountEquity) || 25000;
+  const riskPerTradePct = Number(req.query.riskPerTradePct) || 1;
+  const entryPrice = Number(req.query.entryPrice) || 40;
+  const stopPrice = Number(req.query.stopPrice) || 36;
+  const leverageFactor = Number(req.query.leverageFactor) || 1;
+  const out = simulatePortfolioRisk({
+    accountEquity,
+    riskPerTradePct,
+    entryPrice,
+    stopPrice,
+    instrumentType: leverageFactor > 1 ? 'leveraged_etf' : 'cash_equity',
+    leverageFactor,
+    maxPositionPctEquity: 20,
+    existingPositions: [],
+  });
+  res.json(out);
+});
+
+app.get('/api/risk/portfolio', requireAuth, (_req, res) => {
+  const paperOrders = db.prepare(`SELECT * FROM paper_orders WHERE status = 'OPEN'`).all() as any[];
+  const settings = db.prepare(`SELECT default_initial_capital FROM settings WHERE id = 1`).get() as any;
+  res.json({
+    accountEquity: Number(settings?.default_initial_capital || 25000),
+    positions: paperOrders.map((p) => ({
+      id: p.id,
+      symbol: p.symbol,
+      shares: p.shares,
+      entryPrice: p.entry_price,
+      currentPrice: p.current_price,
+      stopPrice: p.stop_price,
+      leverageFactor: p.leverage_factor,
+      strategyName: p.strategy_name,
+    })),
+  });
+});
+
+app.get('/api/paper-orders', requireAuth, (_req, res) => {
+  res.json({ orders: db.prepare(`SELECT * FROM paper_orders ORDER BY created_at DESC`).all() });
+});
+
+app.post('/api/paper-orders', requireAuth, (req: AuthedRequest, res) => {
+  const schema = z.object({
+    symbol: z.string().trim().toUpperCase().min(1).max(10),
+    direction: z.enum(['long', 'short']).default('long'),
+    strategyName: z.string().trim().min(1).max(120),
+    entryPrice: z.number().positive(),
+    shares: z.number().int().positive(),
+    stopPrice: z.number().positive(),
+    targetPrice: z.number().positive().optional(),
+    leverageFactor: z.number().min(1).max(5).default(1),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid paper order' });
+    return;
+  }
+  const d = parsed.data;
+  const ins = db
+    .prepare(
+      `INSERT INTO paper_orders (symbol, direction, strategy_name, entry_date, entry_price, current_price, shares, stop_price, target_price, leverage_factor, status)
+       VALUES (?, ?, ?, date('now'), ?, ?, ?, ?, ?, ?, 'OPEN')`
+    )
+    .run(
+      d.symbol,
+      d.direction,
+      d.strategyName,
+      d.entryPrice,
+      d.entryPrice,
+      d.shares,
+      d.stopPrice,
+      d.targetPrice ?? null,
+      d.leverageFactor
+    );
+  writeAuditLog(req.user!.username, 'paper_orders.create', String(ins.lastInsertRowid), { symbol: d.symbol });
+  res.status(201).json({ id: Number(ins.lastInsertRowid) });
+});
+
+app.delete('/api/paper-orders/:id', requireAuth, (req, res) => {
+  db.prepare(`UPDATE paper_orders SET status = 'CLOSED' WHERE id = ?`).run(Number(req.params.id));
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// TRADE JOURNAL
+// ============================================================================
+const JournalTradeSchema = z.object({
+  symbol: z.string().trim().toUpperCase().min(1).max(10),
+  direction: z.enum(['long', 'short']).default('long'),
+  entry_time: z.string().min(4),
+  exit_time: z.string().optional().nullable(),
+  planned_entry: z.number().positive(),
+  actual_entry: z.number().positive(),
+  planned_exit: z.number().positive().optional().nullable(),
+  actual_exit: z.number().positive().optional().nullable(),
+  planned_qty: z.number().int().positive(),
+  actual_qty: z.number().int().positive(),
+  stop_price: z.number().positive(),
+  target_price: z.number().positive().optional().nullable(),
+  strategy_name: z.string().max(120).default(''),
+  setup_tag: z.string().max(120).default(''),
+  notes: z.string().max(2000).default(''),
+  emotions: z.string().max(80).default('Calm'),
+  mistakes: z.array(z.string().max(80)).default([]),
+});
+
+function computeJournalStats(trades: any[]) {
+  const closed = trades.filter((t) => t.actual_exit !== null && t.actual_exit !== undefined);
+  const wins = closed.filter((t) => t.realized_pnl > 0);
+  const totalPnl = closed.reduce((s, t) => s + t.realized_pnl, 0);
+  const avgR = closed.length > 0 ? closed.reduce((s, t) => s + t.r_multiple, 0) / closed.length : 0;
+  const winRatePct = closed.length > 0 ? (wins.length / closed.length) * 100 : 0;
+
+  let peak = 0;
+  let cum = 0;
+  let maxDdDollar = 0;
+  for (const t of [...closed].reverse()) {
+    cum += t.realized_pnl;
+    if (cum > peak) peak = cum;
+    maxDdDollar = Math.max(maxDdDollar, peak - cum);
+  }
+
+  const mistakeCounts: Record<string, number> = {};
+  let avgEntrySlippagePct = 0;
+  let sizeDeviationCount = 0;
+
+  for (const t of trades) {
+    const slip = Math.abs(t.actual_entry - t.planned_entry) / Math.max(0.01, t.planned_entry) * 100;
+    avgEntrySlippagePct += slip;
+    if (t.actual_qty !== t.planned_qty) sizeDeviationCount++;
+    for (const m of t.mistakes || []) {
+      mistakeCounts[m] = (mistakeCounts[m] || 0) + 1;
+    }
+  }
+  avgEntrySlippagePct = trades.length > 0 ? avgEntrySlippagePct / trades.length : 0;
+
+  const recurringMistakes = Object.entries(mistakeCounts)
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((a, b) => b.count - a.count);
+
+  const topMistake = recurringMistakes[0]?.tag;
+  const weeklySummary =
+    closed.length === 0
+      ? 'Log your first closed trade to generate a weekly execution review.'
+      : `Logged ${closed.length} closed trade(s) with a ${winRatePct.toFixed(1)}% win rate, ${
+          totalPnl >= 0 ? '+' : ''
+        }$${totalPnl.toFixed(2)} realized P&L, and ${avgR.toFixed(2)}R average expectancy. Average planned-vs-actual entry drift was ${avgEntrySlippagePct.toFixed(
+          2
+        )}%, with ${sizeDeviationCount} sizing deviation(s).${
+          topMistake ? ` Most frequent recurring mistake: "${topMistake}" (${recurringMistakes[0].count}x).` : ' Zero recurring execution mistakes tagged.'
+        }`;
+
+  return {
+    totalTrades: trades.length,
+    closedTrades: closed.length,
+    realizedPnl: Number(totalPnl.toFixed(2)),
+    winRatePct: Number(winRatePct.toFixed(1)),
+    expectancyR: Number(avgR.toFixed(2)),
+    maxDrawdownDollar: Number(maxDdDollar.toFixed(2)),
+    avgEntrySlippagePct: Number(avgEntrySlippagePct.toFixed(2)),
+    sizeDeviationCount,
+    recurringMistakes,
+    weeklySummary,
+  };
+}
+
+app.get('/api/journal/trades', requireAuth, (_req, res) => {
+  const rows = db
+    .prepare(`SELECT * FROM journal_trades WHERE is_deleted = 0 ORDER BY entry_time DESC`)
+    .all()
+    .map((r: any) => ({
+      ...r,
+      mistakes: JSON.parse(r.mistakes_json || '[]'),
+    }));
+  res.json({ trades: rows, summary: computeJournalStats(rows) });
+});
+
+app.get('/api/journal/summary', requireAuth, (_req, res) => {
+  const rows = db
+    .prepare(`SELECT * FROM journal_trades WHERE is_deleted = 0 ORDER BY entry_time DESC`)
+    .all()
+    .map((r: any) => ({ ...r, mistakes: JSON.parse(r.mistakes_json || '[]') }));
+  res.json(computeJournalStats(rows));
+});
+
+app.post('/api/journal/trades', requireAuth, (req: AuthedRequest, res) => {
+  const parsed = JournalTradeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid journal trade' });
+    return;
+  }
+  const d = parsed.data;
+  const riskPerShare = Math.max(0.01, Math.abs(d.planned_entry - d.stop_price));
+  const plannedRisk = riskPerShare * d.planned_qty;
+  const realizedPnl =
+    d.actual_exit != null
+      ? (d.direction === 'long' ? d.actual_exit - d.actual_entry : d.actual_entry - d.actual_exit) * d.actual_qty
+      : 0;
+  const rMultiple = d.actual_exit != null ? realizedPnl / Math.max(1, plannedRisk) : 0;
+
+  const ins = db
+    .prepare(
+      `INSERT INTO journal_trades (
+         symbol, direction, entry_time, exit_time, planned_entry, actual_entry,
+         planned_exit, actual_exit, planned_qty, actual_qty, stop_price, target_price,
+         strategy_name, setup_tag, notes, emotions, mistakes_json, realized_pnl, r_multiple
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      d.symbol,
+      d.direction,
+      d.entry_time,
+      d.exit_time ?? null,
+      d.planned_entry,
+      d.actual_entry,
+      d.planned_exit ?? null,
+      d.actual_exit ?? null,
+      d.planned_qty,
+      d.actual_qty,
+      d.stop_price,
+      d.target_price ?? null,
+      d.strategy_name,
+      d.setup_tag,
+      d.notes,
+      d.emotions,
+      JSON.stringify(d.mistakes),
+      Number(realizedPnl.toFixed(2)),
+      Number(rMultiple.toFixed(2))
+    );
+
+  writeAuditLog(req.user!.username, 'journal.create', String(ins.lastInsertRowid), { symbol: d.symbol });
+  res.status(201).json({ id: Number(ins.lastInsertRowid), realized_pnl: Number(realizedPnl.toFixed(2)), r_multiple: Number(rMultiple.toFixed(2)) });
+});
+
+app.put('/api/journal/trades/:id', requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const parsed = JournalTradeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid journal trade' });
+    return;
+  }
+  const d = parsed.data;
+  const riskPerShare = Math.max(0.01, Math.abs(d.planned_entry - d.stop_price));
+  const plannedRisk = riskPerShare * d.planned_qty;
+  const realizedPnl =
+    d.actual_exit != null
+      ? (d.direction === 'long' ? d.actual_exit - d.actual_entry : d.actual_entry - d.actual_exit) * d.actual_qty
+      : 0;
+  const rMultiple = d.actual_exit != null ? realizedPnl / Math.max(1, plannedRisk) : 0;
+
+  db.prepare(
+    `UPDATE journal_trades SET
+       symbol=?, direction=?, entry_time=?, exit_time=?, planned_entry=?, actual_entry=?,
+       planned_exit=?, actual_exit=?, planned_qty=?, actual_qty=?, stop_price=?, target_price=?,
+       strategy_name=?, setup_tag=?, notes=?, emotions=?, mistakes_json=?, realized_pnl=?, r_multiple=?,
+       updated_at=datetime('now')
+     WHERE id=?`
+  ).run(
+    d.symbol,
+    d.direction,
+    d.entry_time,
+    d.exit_time ?? null,
+    d.planned_entry,
+    d.actual_entry,
+    d.planned_exit ?? null,
+    d.actual_exit ?? null,
+    d.planned_qty,
+    d.actual_qty,
+    d.stop_price,
+    d.target_price ?? null,
+    d.strategy_name,
+    d.setup_tag,
+    d.notes,
+    d.emotions,
+    JSON.stringify(d.mistakes),
+    Number(realizedPnl.toFixed(2)),
+    Number(rMultiple.toFixed(2)),
+    id
+  );
+  res.json({ ok: true });
+});
+
+app.delete('/api/journal/trades/:id', requireAuth, (req, res) => {
+  db.prepare(`UPDATE journal_trades SET is_deleted = 1, updated_at = datetime('now') WHERE id = ?`).run(
+    Number(req.params.id)
+  );
+  res.json({ ok: true });
+});
+
+app.post('/api/journal/import', requireAuth, (req: AuthedRequest, res) => {
+  const csvText = String(req.body?.csvText || '');
+  const lines = csvText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) {
+    res.status(400).json({ error: 'CSV must have a header row and at least one trade row.' });
+    return;
+  }
+  const headers = lines[0].split(',').map((h) => h.trim().toLowerCase());
+  const col = (row: string[], name: string, fallback = '') => {
+    const idx = headers.indexOf(name);
+    return idx >= 0 ? (row[idx] ?? fallback).trim() : fallback;
+  };
+
+  let imported = 0;
+  const ins = db.prepare(`
+    INSERT INTO journal_trades (
+      symbol, direction, entry_time, exit_time, planned_entry, actual_entry,
+      planned_exit, actual_exit, planned_qty, actual_qty, stop_price, target_price,
+      strategy_name, setup_tag, notes, emotions, mistakes_json, realized_pnl, r_multiple
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  for (let i = 1; i < lines.length; i++) {
+    const row = lines[i].split(',');
+    const symbol = col(row, 'symbol').toUpperCase();
+    const actualEntry = Number(col(row, 'actual_entry') || col(row, 'entry_price'));
+    const actualExit = Number(col(row, 'actual_exit') || col(row, 'exit_price'));
+    const qty = Math.max(1, Math.round(Number(col(row, 'actual_qty') || col(row, 'quantity') || '10')));
+    if (!symbol || Number.isNaN(actualEntry) || actualEntry <= 0) continue;
+
+    const plannedEntry = Number(col(row, 'planned_entry')) || actualEntry;
+    const stopPrice = Number(col(row, 'stop_price')) || Number((actualEntry * 0.92).toFixed(2));
+    const direction = col(row, 'direction', 'long').toLowerCase() === 'short' ? 'short' : 'long';
+    const pnl =
+      !Number.isNaN(actualExit) && actualExit > 0
+        ? (direction === 'long' ? actualExit - actualEntry : actualEntry - actualExit) * qty
+        : 0;
+    const rMult = pnl / Math.max(1, Math.abs(plannedEntry - stopPrice) * qty);
+
+    ins.run(
+      symbol,
+      direction,
+      col(row, 'entry_time') || new Date().toISOString().slice(0, 16).replace('T', ' '),
+      col(row, 'exit_time') || null,
+      plannedEntry,
+      actualEntry,
+      Number(col(row, 'planned_exit')) || null,
+      !Number.isNaN(actualExit) && actualExit > 0 ? actualExit : null,
+      qty,
+      qty,
+      stopPrice,
+      Number(col(row, 'target_price')) || null,
+      col(row, 'strategy_name') || 'CSV Import',
+      col(row, 'setup_tag') || 'Imported',
+      col(row, 'notes') || '',
+      col(row, 'emotions') || 'Neutral',
+      '[]',
+      Number(pnl.toFixed(2)),
+      Number(rMult.toFixed(2))
+    );
+    imported++;
+  }
+
+  writeAuditLog(req.user!.username, 'journal.import', 'csv', { imported });
+  res.json({ imported });
+});
+
+// ============================================================================
+// AI ASSISTANT (Gemini, xAI Grok, OpenRouter — Server-Side Only)
+// ============================================================================
+app.get('/api/ai/providers', requireAuth, (_req, res) => {
+  res.json({ providers: getProviderStatuses() });
+});
+
+app.get('/api/ai/threads', requireAuth, (_req, res) => {
+  const threads = db
+    .prepare(
+      `SELECT t.*, (SELECT COUNT(*) FROM ai_messages m WHERE m.thread_id = t.id) as message_count
+       FROM ai_threads t ORDER BY t.updated_at DESC LIMIT 40`
+    )
+    .all();
+  res.json({ threads });
+});
+
+app.get('/api/ai/threads/:id', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const thread = db.prepare(`SELECT * FROM ai_threads WHERE id = ?`).get(id);
+  if (!thread) {
+    res.status(404).json({ error: 'Thread not found.' });
+    return;
+  }
+  const messages = db
+    .prepare(`SELECT * FROM ai_messages WHERE thread_id = ? ORDER BY created_at ASC, id ASC`)
+    .all(id);
+  res.json({ thread, messages });
+});
+
+app.delete('/api/ai/threads/:id', requireAuth, (req, res) => {
+  db.prepare(`DELETE FROM ai_threads WHERE id = ?`).run(Number(req.params.id));
+  res.json({ ok: true });
+});
+
+function buildResearchContext(strategyId?: number): string {
+  const settings = db.prepare(`SELECT * FROM settings WHERE id = 1`).get() as any;
+  const symbols = db
+    .prepare(`SELECT symbol, bar_count, start_date, end_date, warnings_json FROM datasets WHERE timeframe='1d' AND adjustment='forward'`)
+    .all() as any[];
+
+  const strat = strategyId
+    ? (db.prepare(`SELECT * FROM strategies WHERE id = ?`).get(strategyId) as any)
+    : (db.prepare(`SELECT * FROM strategies WHERE is_archived = 0 ORDER BY updated_at DESC LIMIT 1`).get() as any);
+
+  const latestVer = strat
+    ? (db
+        .prepare(`SELECT spec_yaml FROM strategy_versions WHERE strategy_id = ? ORDER BY version_number DESC LIMIT 1`)
+        .get(strat.id) as any)
+    : null;
+
+  const latestBt = strat
+    ? (db
+        .prepare(`SELECT metrics_json, start_date, end_date, symbols_json FROM backtest_runs WHERE strategy_id = ? ORDER BY created_at DESC LIMIT 1`)
+        .get(strat.id) as any)
+    : null;
+
+  const latestVal = strat
+    ? (db
+        .prepare(`SELECT verdict, mode, holdout_unlocked, result_json FROM validation_runs WHERE strategy_id = ? ORDER BY created_at DESC LIMIT 1`)
+        .get(strat.id) as any)
+    : null;
+
+  const parts: string[] = [
+    `User Risk Defaults: Capital=$${settings?.default_initial_capital || 25000}, Risk/Trade=${settings?.default_risk_per_trade_pct || 1}%, Comm=$${settings?.default_commission_per_share || 0.005}/sh, Slippage=${settings?.default_slippage_bps || 5} bps. Live trading is DISABLED.`,
+    `Cached Daily Symbols: ${symbols.map((s) => `${s.symbol} (${s.bar_count} bars, ${s.start_date}..${s.end_date})`).join('; ')}`,
+  ];
+  if (strat && latestVer) {
+    parts.push(`Active Strategy (${strat.name}, status=${strat.status}):\n${latestVer.spec_yaml}`);
+  }
+  if (latestBt) {
+    parts.push(
+      `Latest Deterministic Backtest (${latestBt.start_date}..${latestBt.end_date}, ${latestBt.symbols_json}): ${latestBt.metrics_json}`
+    );
+  }
+  if (latestVal) {
+    const vr = JSON.parse(latestVal.result_json);
+    parts.push(
+      `Latest Walk-Forward Validation (${latestVal.mode}, verdict=${latestVal.verdict}): IS Avg Sharpe=${vr.inSampleAggregate?.avgSharpe}, OOS Avg Sharpe=${vr.outOfSampleAggregate?.avgSharpe}, OOS Trades=${vr.outOfSampleAggregate?.totalTrades}, OOS MaxDD=${vr.outOfSampleAggregate?.maxDrawdownPct}%`
+    );
+  }
+  return parts.join('\n\n');
+}
+
+const AIChatInputSchema = z.object({
+  threadId: z.number().int().positive().optional(),
+  provider: z.enum(['gemini', 'grok', 'openrouter']).default('gemini'),
+  model: z.string().min(2).max(120).default('gemini-4-hydrogen'),
+  temperature: z.number().min(0).max(1.5).default(0.3),
+  message: z.string().trim().min(1).max(6000),
+  strategyId: z.number().int().positive().optional(),
+  draftStrategyMode: z.boolean().optional().default(false),
+});
+
+async function handleAIChat(req: AuthedRequest, res: Response, forceDraftMode: boolean): Promise<void> {
+  const parsed = AIChatInputSchema.safeParse({
+    ...req.body,
+    draftStrategyMode: forceDraftMode || req.body?.draftStrategyMode,
+  });
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid AI prompt' });
+    return;
+  }
+
+  const d = parsed.data;
+  let threadId = d.threadId;
+  if (!threadId) {
+    const title = d.message.slice(0, 64) + (d.message.length > 64 ? '…' : '');
+    const tIns = db
+      .prepare(`INSERT INTO ai_threads (title, provider, model, strategy_id) VALUES (?, ?, ?, ?)`)
+      .run(title, d.provider, d.model, d.strategyId ?? null);
+    threadId = Number(tIns.lastInsertRowid);
+  } else {
+    db.prepare(`UPDATE ai_threads SET provider = ?, model = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      d.provider,
+      d.model,
+      threadId
+    );
+  }
+
+  db.prepare(`INSERT INTO ai_messages (thread_id, role, content) VALUES (?, 'user', ?)`).run(threadId, d.message);
+
+  const history = db
+    .prepare(`SELECT role, content FROM ai_messages WHERE thread_id = ? ORDER BY id DESC LIMIT 12`)
+    .all(threadId)
+    .reverse() as Array<{ role: 'user' | 'assistant'; content: string }>;
+
+  try {
+    const aiResp = await invokeAIProvider({
+      provider: d.provider as AIProviderId,
+      model: d.model,
+      temperature: d.temperature,
+      messages: history,
+      contextSummary: buildResearchContext(d.strategyId),
+      draftStrategyMode: d.draftStrategyMode,
+    });
+
+    const msgIns = db
+      .prepare(
+        `INSERT INTO ai_messages (thread_id, role, content, extracted_yaml, provider, model, prompt_tokens, completion_tokens, estimated_cost_usd, latency_ms)
+         VALUES (?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        threadId,
+        aiResp.content,
+        aiResp.extractedYaml,
+        aiResp.provider,
+        aiResp.model,
+        aiResp.promptTokens,
+        aiResp.completionTokens,
+        aiResp.estimatedCostUsd,
+        aiResp.latencyMs
+      );
+
+    db.prepare(
+      `INSERT INTO ai_usage (thread_id, provider, model, prompt_tokens, completion_tokens, estimated_cost_usd, latency_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      threadId,
+      aiResp.provider,
+      aiResp.model,
+      aiResp.promptTokens,
+      aiResp.completionTokens,
+      aiResp.estimatedCostUsd,
+      aiResp.latencyMs
+    );
+
+    const yamlValidation = aiResp.extractedYaml ? parseAndValidateStrategy(aiResp.extractedYaml) : null;
+
+    res.json({
+      threadId,
+      messageId: Number(msgIns.lastInsertRowid),
+      response: aiResp,
+      yamlValidation,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'AI provider request failed.';
+    res.status(502).json({ error: message, threadId });
+  }
+}
+
+app.post('/api/ai/chat', requireAuth, rateLimit('ai', 25, 60_000), (req: AuthedRequest, res) => {
+  void handleAIChat(req, res, false);
+});
+
+app.post('/api/ai/strategy-draft', requireAuth, rateLimit('ai', 20, 60_000), (req: AuthedRequest, res) => {
+  void handleAIChat(req, res, true);
+});
+
+// ============================================================================
+// MOOMOO CONNECTION & QUOTA
+// ============================================================================
+app.get('/api/moomoo/status', requireAuth, async (_req, res) => {
+  res.json(await getMoomooStatus());
+});
+
+app.post('/api/moomoo/connect', requireAuth, async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    authMode: z.enum(['oauth_pkce', 'opend_gateway']).default('oauth_pkce'),
+    opendHost: z.string().default('127.0.0.1'),
+    opendPort: z.number().int().min(1024).max(65535).default(11111),
+    accountLabel: z.string().max(80).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid Moomoo connection configuration.' });
+    return;
+  }
+  const result = await connectMoomoo(req.user!.username, parsed.data);
+  res.json(result);
+});
+
+app.post('/api/moomoo/disconnect', requireAuth, async (req: AuthedRequest, res) => {
+  const status = await disconnectMoomoo(req.user!.username);
+  res.json({ status });
+});
+
+app.get('/api/moomoo/quota', requireAuth, async (_req, res) => {
+  const st = await getMoomooStatus();
+  res.json({
+    used: st.quotaUsed,
+    limit: st.quotaLimit,
+    remaining: st.quotaRemaining,
+    note: 'Cached bars in local SQLite/Parquet are reused automatically and do not consume K-line quota.',
+  });
+});
+
+// ============================================================================
+// SETTINGS, BACKUP / RESTORE & AUDIT LOGS
+// ============================================================================
+app.get('/api/settings', requireAuth, async (_req, res) => {
+  const settings = db.prepare(`SELECT * FROM settings WHERE id = 1`).get() as any;
+  const moomoo = await getMoomooStatus();
+  const usageSummary = db
+    .prepare(
+      `SELECT COUNT(*) as calls, COALESCE(SUM(prompt_tokens + completion_tokens), 0) as total_tokens,
+              COALESCE(SUM(estimated_cost_usd), 0) as total_cost_usd
+       FROM ai_usage`
+    )
+    .get();
+  res.json({
+    settings: {
+      ...settings,
+      live_trading_enabled: false,
+      single_user_mode: Boolean(settings.single_user_mode),
+      approvalCriteria: JSON.parse(settings.approval_criteria_json || '{}'),
+    },
+    moomoo,
+    aiProviders: getProviderStatuses(),
+    aiUsage: usageSummary,
+  });
+});
+
+app.put('/api/settings', requireAuth, (req: AuthedRequest, res) => {
+  const schema = z.object({
+    default_initial_capital: z.number().min(1000).max(50_000_000),
+    default_commission_per_share: z.number().min(0).max(1),
+    default_slippage_bps: z.number().min(0).max(200),
+    default_risk_per_trade_pct: z.number().min(0.1).max(10),
+    timezone: z.string().min(2).max(60),
+    data_dir: z.string().min(1).max(160),
+    backup_dir: z.string().min(1).max(160),
+    single_user_mode: z.boolean().default(true),
+    approvalCriteria: z
+      .object({
+        minTrades: z.number().int().min(5).max(500),
+        minOosExpectancyR: z.number().min(-1).max(5),
+        maxDrawdownPct: z.number().min(2).max(80),
+        minProfitFactor: z.number().min(0.5).max(5),
+        minSharpe: z.number().min(-1).max(5),
+      })
+      .optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid settings' });
+    return;
+  }
+  const d = parsed.data;
+  const existing = db.prepare(`SELECT approval_criteria_json FROM settings WHERE id = 1`).get() as any;
+
+  // Live trading remains strictly locked off in v1
+  db.prepare(`
+    UPDATE settings SET
+      default_initial_capital = ?,
+      default_commission_per_share = ?,
+      default_slippage_bps = ?,
+      default_risk_per_trade_pct = ?,
+      timezone = ?,
+      data_dir = ?,
+      backup_dir = ?,
+      single_user_mode = ?,
+      live_trading_enabled = 0,
+      approval_criteria_json = ?,
+      updated_at = datetime('now')
+    WHERE id = 1
+  `).run(
+    d.default_initial_capital,
+    d.default_commission_per_share,
+    d.default_slippage_bps,
+    d.default_risk_per_trade_pct,
+    d.timezone,
+    d.data_dir,
+    d.backup_dir,
+    d.single_user_mode ? 1 : 0,
+    d.approvalCriteria ? JSON.stringify(d.approvalCriteria) : existing.approval_criteria_json
+  );
+
+  writeAuditLog(req.user!.username, 'settings.update', 'settings', { timezone: d.timezone });
+  res.json({ ok: true });
+});
+
+app.get('/api/backup/export', requireAuth, (req: AuthedRequest, res) => {
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    version: '1.0',
+    settings: db.prepare(`SELECT * FROM settings WHERE id = 1`).get(),
+    symbols: db.prepare(`SELECT * FROM symbols WHERE is_deleted = 0`).all(),
+    strategies: db.prepare(`SELECT * FROM strategies`).all(),
+    strategy_versions: db.prepare(`SELECT * FROM strategy_versions`).all(),
+    journal_trades: db.prepare(`SELECT * FROM journal_trades WHERE is_deleted = 0`).all(),
+    paper_orders: db.prepare(`SELECT * FROM paper_orders`).all(),
+  };
+  writeAuditLog(req.user!.username, 'backup.export', 'database', {});
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Content-Disposition', 'attachment; filename="apexswing_lab_backup.json"');
+  res.json(payload);
+});
+
+app.post('/api/backup/restore', requireAuth, (req: AuthedRequest, res) => {
+  const body = req.body;
+  if (!body || typeof body !== 'object' || !Array.isArray(body.strategies)) {
+    res.status(400).json({ error: 'Invalid backup JSON payload.' });
+    return;
+  }
+  let restoredJournals = 0;
+  if (Array.isArray(body.journal_trades)) {
+    const ins = db.prepare(`
+      INSERT OR IGNORE INTO journal_trades (
+        symbol, direction, entry_time, exit_time, planned_entry, actual_entry,
+        planned_exit, actual_exit, planned_qty, actual_qty, stop_price, target_price,
+        strategy_name, setup_tag, notes, emotions, mistakes_json, realized_pnl, r_multiple
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const t of body.journal_trades) {
+      if (!t.symbol || !t.entry_time) continue;
+      ins.run(
+        t.symbol,
+        t.direction || 'long',
+        t.entry_time,
+        t.exit_time ?? null,
+        Number(t.planned_entry) || 1,
+        Number(t.actual_entry) || 1,
+        t.planned_exit ?? null,
+        t.actual_exit ?? null,
+        Number(t.planned_qty) || 1,
+        Number(t.actual_qty) || 1,
+        Number(t.stop_price) || 1,
+        t.target_price ?? null,
+        t.strategy_name || '',
+        t.setup_tag || '',
+        t.notes || '',
+        t.emotions || 'Calm',
+        typeof t.mistakes_json === 'string' ? t.mistakes_json : '[]',
+        Number(t.realized_pnl) || 0,
+        Number(t.r_multiple) || 0
+      );
+      restoredJournals++;
+    }
+  }
+  writeAuditLog(req.user!.username, 'backup.restore', 'database', { restoredJournals });
+  res.json({ ok: true, restoredJournals });
+});
+
+app.get('/api/audit-logs', requireAuth, (_req, res) => {
+  const logs = db.prepare(`SELECT * FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT 40`).all();
+  res.json({ logs });
+});
+
+// ============================================================================
+// VITE / STATIC FRONTEND SERVING
+// ============================================================================
+function resolveBindConfig(): { port: number; host: string } {
+  const args = process.argv.slice(2);
+  let cliPort: number | undefined;
+  let cliHost: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--port' && args[i + 1]) {
+      const p = Number(args[i + 1]);
+      if (Number.isInteger(p) && p > 0) cliPort = p;
+    } else if (args[i].startsWith('--port=')) {
+      const p = Number(args[i].slice('--port='.length));
+      if (Number.isInteger(p) && p > 0) cliPort = p;
+    } else if (args[i] === '--host' && args[i + 1]) {
+      cliHost = args[i + 1];
+    } else if (args[i].startsWith('--host=')) {
+      cliHost = args[i].slice('--host='.length);
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  const safeEnvPort =
+    Number.isInteger(envPort) && envPort > 0 && envPort !== Number(process.env.NGINX_PORT || 8080)
+      ? envPort
+      : undefined;
+  return {
+    port: cliPort ?? safeEnvPort ?? 3000,
+    host: cliHost || '0.0.0.0',
+  };
+}
+
+const { port: PORT, host: HOST } = resolveBindConfig();
+
+async function startServer() {
+  let viteMiddleware: express.RequestHandler | null = null;
+  let viteInitPromise: Promise<void> | null = null;
+
+  if (process.env.NODE_ENV !== 'production') {
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    viteInitPromise = (async () => {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: !hmrDisabled,
+          watch: hmrDisabled ? null : {},
+        },
+        appType: 'spa',
+      });
+      viteMiddleware = vite.middlewares;
+    })();
+
+    app.use(async (req, res, next) => {
+      try {
+        if (!viteMiddleware && viteInitPromise) {
+          await viteInitPromise;
+        }
+        if (viteMiddleware) {
+          viteMiddleware(req, res, next);
+          return;
+        }
+        next();
+      } catch (err) {
+        next(err);
+      }
+    });
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  app.listen(PORT, HOST, () => {
+    console.log(`ApexSwing Lab running at http://localhost:${PORT}`);
+    // Populate initial market data & strategies asynchronously right after binding
+    setImmediate(() => {
+      try {
+        ensureSeeded();
+      } catch (err) {
+        console.error('Background database seeding failed:', err);
+      }
+    });
+  });
+
+  if (viteInitPromise) {
+    viteInitPromise.catch((err) => {
+      console.error('Failed to initialize Vite dev middleware:', err);
+    });
+  }
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

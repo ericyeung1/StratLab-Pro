@@ -177,7 +177,7 @@ export function MultiSymbolSelector({
         <div
           role="dialog"
           aria-label="Choose or add trading symbol"
-          className="absolute left-0 top-full mt-2 z-40 w-80 sm:w-96 rounded-xl bg-[#111827] border border-slate-700 shadow-2xl overflow-hidden"
+          className="absolute left-0 top-full mt-2 z-40 w-[min(22rem,calc(100vw-2rem))] sm:w-96 max-w-[calc(100vw-2rem)] rounded-xl bg-[#111827] border border-slate-700 shadow-2xl overflow-hidden"
         >
           <div className="p-2.5 border-b border-slate-800 flex items-center gap-2">
             <Search className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
@@ -444,7 +444,7 @@ export function SingleSymbolPicker({
         <div
           role="dialog"
           aria-label="Select or add symbol"
-          className="absolute left-0 right-0 top-full mt-1.5 z-40 min-w-[280px] rounded-xl bg-[#111827] border border-slate-700 shadow-2xl overflow-hidden"
+          className="absolute left-0 right-0 top-full mt-1.5 z-40 min-w-[min(280px,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] rounded-xl bg-[#111827] border border-slate-700 shadow-2xl overflow-hidden"
         >
           <div className="p-2.5 border-b border-slate-800 flex items-center gap-2">
             <Search className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />

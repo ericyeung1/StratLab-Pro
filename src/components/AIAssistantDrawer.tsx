@@ -44,13 +44,26 @@ interface AIMessage {
   created_at: string;
 }
 
+export interface AIWorkspaceContext {
+  pageLabel: string;
+  symbol?: string;
+  strategyId?: number | null;
+  backtestId?: number | null;
+}
+
 interface AIAssistantPanelProps {
   embedded?: boolean;
   onClose?: () => void;
   onStrategySaved?: () => void;
+  activeContext?: AIWorkspaceContext;
 }
 
-export function AIAssistantPanel({ embedded = false, onClose, onStrategySaved }: AIAssistantPanelProps) {
+export function AIAssistantPanel({
+  embedded = false,
+  onClose,
+  onStrategySaved,
+  activeContext,
+}: AIAssistantPanelProps) {
   const qc = useQueryClient();
   const [provider, setProvider] = useState<'gemini' | 'grok' | 'openrouter'>('gemini');
   const [model, setModel] = useState('gemini-4-hydrogen');
@@ -58,6 +71,7 @@ export function AIAssistantPanel({ embedded = false, onClose, onStrategySaved }:
   const [activeThreadId, setActiveThreadId] = useState<number | null>(null);
   const [input, setInput] = useState('');
   const [draftMode, setDraftMode] = useState(false);
+  const [showModelSettings, setShowModelSettings] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const providersQuery = useQuery({
@@ -187,26 +201,45 @@ export function AIAssistantPanel({ embedded = false, onClose, onStrategySaved }:
               setActiveThreadId(null);
               setSaveFeedback(null);
             }}
-            className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-700 text-xs font-medium text-slate-200 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+            className="h-10 sm:h-9 px-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-700 text-xs font-medium text-slate-200 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
           >
             <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>New Thread</span>
+            <span className="hidden xs:inline sm:inline">New Thread</span>
+            <span className="xs:hidden sm:hidden">New</span>
           </button>
           {onClose && (
             <button
               type="button"
               onClick={onClose}
               aria-label="Close AI Assistant drawer"
-              className="w-9 h-9 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 cursor-pointer"
+              className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 sm:w-9 sm:h-9 -mr-1.5 sm:mr-0 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 cursor-pointer"
             >
-              <X className="w-4 h-4" />
+              <X className="w-5 h-5 sm:w-4 sm:h-4" />
             </button>
           )}
         </div>
       </div>
 
-      {/* Provider, Model & Temperature Controls */}
-      <div className="px-4 py-3 border-b border-slate-800/90 bg-[#0B0F17]/60 grid grid-cols-1 sm:grid-cols-3 gap-3">
+      {/* Mobile Compact Model Summary Strip (expands Provider/Model/Temp on tap) */}
+      <div className="sm:hidden px-4 py-2 border-b border-slate-800/90 bg-[#0B0F17]/60 flex items-center justify-between gap-2 text-xs">
+        <span className="font-mono text-slate-300 truncate">
+          {provider} · {model} · T={temperature.toFixed(1)}
+        </span>
+        <button
+          type="button"
+          onClick={() => setShowModelSettings((v) => !v)}
+          className="h-8 px-2.5 rounded-md border border-slate-700 bg-[#111827] text-slate-200 text-xs font-medium cursor-pointer shrink-0 whitespace-nowrap"
+        >
+          {showModelSettings ? 'Hide Model' : 'Model'}
+        </button>
+      </div>
+
+      {/* Provider, Model & Temperature Controls (collapsible on mobile, always open on sm+) */}
+      <div
+        className={`${
+          showModelSettings ? 'grid' : 'hidden sm:grid'
+        } px-4 py-3 border-b border-slate-800/90 bg-[#0B0F17]/60 grid-cols-1 sm:grid-cols-3 gap-3`}
+      >
         <div>
           <label htmlFor="ai-provider-select" className="block text-[11px] font-medium text-slate-400 mb-1">
             Provider
@@ -267,6 +300,38 @@ export function AIAssistantPanel({ embedded = false, onClose, onStrategySaved }:
           />
         </div>
       </div>
+
+      {/* Active Workspace Context Strip */}
+      {activeContext && (
+        <div className="px-4 py-2 border-b border-slate-800/80 bg-blue-950/25 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-slate-300 truncate">
+            Active View: <strong className="text-blue-300">{activeContext.pageLabel}</strong>
+            {activeContext.symbol ? ` · ${activeContext.symbol}` : ''}
+            {activeContext.backtestId ? ` · Run #${activeContext.backtestId}` : ''}
+          </span>
+          <button
+            type="button"
+            disabled={sendMutation.isPending}
+            onClick={() => {
+              const ctxParts = [
+                `Workspace: ${activeContext.pageLabel}`,
+                activeContext.symbol ? `Focused Symbol: ${activeContext.symbol}` : null,
+                activeContext.backtestId ? `Focused Backtest Run ID: #${activeContext.backtestId}` : null,
+                activeContext.strategyId ? `Focused Strategy ID: #${activeContext.strategyId}` : null,
+              ]
+                .filter(Boolean)
+                .join(' | ');
+              const prompt = `Analyze my current workspace context (${ctxParts}). Highlight key technical/statistical risks, potential overfitting or correlation traps, and recommend the next concrete research action.`;
+              setInput(prompt);
+              setDraftMode(false);
+            }}
+            className="h-7 px-2.5 inline-flex items-center gap-1.5 rounded bg-blue-600/25 hover:bg-blue-600/40 border border-blue-500/40 text-blue-200 text-[11px] font-medium cursor-pointer whitespace-nowrap"
+          >
+            <Sparkles className="w-3 h-3" aria-hidden="true" />
+            <span>Analyze Current View</span>
+          </button>
+        </div>
+      )}
 
       {/* Main Split: Threads + Conversation */}
       <div className="flex-1 min-h-0 flex flex-col md:flex-row">
@@ -434,7 +499,10 @@ export function AIAssistantPanel({ embedded = false, onClose, onStrategySaved }:
           </div>
 
           {/* Input Composer */}
-          <form onSubmit={handleSubmit} className="p-3.5 border-t border-slate-800 bg-[#0B0F17]/70 space-y-2.5">
+          <form
+            onSubmit={handleSubmit}
+            className="p-3.5 pb-[calc(0.875rem+env(safe-area-inset-bottom))] border-t border-slate-800 bg-[#0B0F17]/70 space-y-2.5"
+          >
             <div className="flex items-center justify-between gap-2">
               <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
                 <input
@@ -484,17 +552,23 @@ export function AIAssistantDrawer({
   open,
   onClose,
   onStrategySaved,
+  activeContext,
 }: {
   open: boolean;
   onClose: () => void;
   onStrategySaved?: () => void;
+  activeContext?: AIWorkspaceContext;
 }) {
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex justify-end">
       <div className="fixed inset-0 bg-black/60" onClick={onClose} aria-hidden="true" />
       <div className="relative w-full max-w-xl h-full bg-[#0E1422] border-l border-slate-800 shadow-2xl">
-        <AIAssistantPanel onClose={onClose} onStrategySaved={onStrategySaved} />
+        <AIAssistantPanel
+          onClose={onClose}
+          onStrategySaved={onStrategySaved}
+          activeContext={activeContext}
+        />
       </div>
     </div>
   );

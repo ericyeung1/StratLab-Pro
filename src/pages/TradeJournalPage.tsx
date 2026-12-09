@@ -1,7 +1,18 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Plus, Upload, Trash2, CheckCircle2, AlertCircle } from 'lucide-react';
-import { apiFetch, fmtCurrency, fmtPct, fmtSignedCurrency } from '../lib/api';
+import {
+  ResponsiveContainer,
+  AreaChart,
+  Area,
+  XAxis,
+  YAxis,
+  Tooltip,
+  CartesianGrid,
+  ReferenceLine,
+} from 'recharts';
+import { Plus, Upload, Download, Trash2, CheckCircle2, AlertCircle, Search } from 'lucide-react';
+import { apiFetch, csvCell, downloadTextFile, fmtCurrency, fmtPct, fmtSignedCurrency } from '../lib/api';
+import { SingleSymbolPicker } from '../components/SymbolSelector';
 
 interface JournalTrade {
   id: number;
@@ -77,9 +88,20 @@ export function TradeJournalPage() {
     'symbol,direction,entry_time,exit_time,planned_entry,actual_entry,actual_exit,actual_qty,stop_price,strategy_name,setup_tag,emotions,notes\nQQQ,long,2026-11-20 09:32,2026-11-26 15:20,492.0,492.4,504.8,12,475.0,QQQ Bollinger Oversold Reversion,RSI Dip,Calm,Executed cleanly'
   );
 
+  // Ledger filters & curve mode
+  const [curveMode, setCurveMode] = useState<'pnl' | 'r'>('pnl');
+  const [searchText, setSearchText] = useState('');
+  const [outcomeFilter, setOutcomeFilter] = useState<'ALL' | 'WIN' | 'LOSS' | 'OPEN'>('ALL');
+  const [mistakeFilter, setMistakeFilter] = useState<string>('ALL');
+
   const journalQuery = useQuery({
     queryKey: ['journal-trades'],
     queryFn: () => apiFetch<{ trades: JournalTrade[]; summary: JournalSummary }>('/api/journal/trades'),
+  });
+
+  const strategiesQuery = useQuery({
+    queryKey: ['strategies'],
+    queryFn: () => apiFetch<{ strategies: Array<{ id: number; name: string }> }>('/api/strategies'),
   });
 
   const addMutation = useMutation({
@@ -140,8 +162,103 @@ export function TradeJournalPage() {
   const trades = journalQuery.data?.trades ?? [];
   const summary = journalQuery.data?.summary;
 
+  const equityCurve = useMemo(() => {
+    const closed = [...trades]
+      .filter((t) => t.actual_exit != null)
+      .sort((a, b) => (a.exit_time || a.entry_time).localeCompare(b.exit_time || b.entry_time));
+    let cumPnl = 0;
+    let cumR = 0;
+    return closed.map((t, idx) => {
+      cumPnl += t.realized_pnl;
+      cumR += t.r_multiple;
+      return {
+        label: `${(t.exit_time || t.entry_time).slice(0, 10)} (#${idx + 1})`,
+        shortDate: (t.exit_time || t.entry_time).slice(5, 10),
+        symbol: t.symbol,
+        cumPnl: Number(cumPnl.toFixed(2)),
+        cumR: Number(cumR.toFixed(2)),
+      };
+    });
+  }, [trades]);
+
+  const allMistakeTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of trades) {
+      for (const m of t.mistakes) set.add(m);
+    }
+    return Array.from(set).sort();
+  }, [trades]);
+
+  const filteredTrades = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    return trades.filter((t) => {
+      if (outcomeFilter === 'WIN' && !(t.actual_exit != null && t.realized_pnl > 0)) return false;
+      if (outcomeFilter === 'LOSS' && !(t.actual_exit != null && t.realized_pnl <= 0)) return false;
+      if (outcomeFilter === 'OPEN' && t.actual_exit != null) return false;
+      if (mistakeFilter !== 'ALL' && !t.mistakes.includes(mistakeFilter)) return false;
+      if (q) {
+        const hay = `${t.symbol} ${t.strategy_name} ${t.setup_tag} ${t.emotions} ${t.notes} ${t.mistakes.join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [trades, searchText, outcomeFilter, mistakeFilter]);
+
   const toggleMistake = (tag: string) => {
     setSelectedMistakes((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]));
+  };
+
+  const exportJournalCsv = () => {
+    if (filteredTrades.length === 0) return;
+    const header = [
+      'symbol',
+      'direction',
+      'entry_time',
+      'exit_time',
+      'planned_entry',
+      'actual_entry',
+      'planned_exit',
+      'actual_exit',
+      'planned_qty',
+      'actual_qty',
+      'stop_price',
+      'target_price',
+      'realized_pnl',
+      'r_multiple',
+      'strategy_name',
+      'setup_tag',
+      'emotions',
+      'mistakes',
+      'notes',
+    ].join(',');
+    const rows = filteredTrades.map((t) =>
+      [
+        t.symbol,
+        t.direction,
+        t.entry_time,
+        t.exit_time ?? '',
+        t.planned_entry,
+        t.actual_entry,
+        t.planned_exit ?? '',
+        t.actual_exit ?? '',
+        t.planned_qty,
+        t.actual_qty,
+        t.stop_price,
+        t.target_price ?? '',
+        t.realized_pnl,
+        t.r_multiple,
+        t.strategy_name,
+        t.setup_tag,
+        t.emotions,
+        t.mistakes.join('; '),
+        t.notes,
+      ]
+        .map(csvCell)
+        .join(',')
+    );
+    const stamp = new Date().toISOString().slice(0, 10);
+    downloadTextFile(`apexswing-journal-${stamp}.csv`, `${header}\n${rows.join('\n')}\n`, 'text/csv;charset=utf-8');
+    setFeedback({ ok: true, text: `Exported ${filteredTrades.length} journal trade(s) to CSV.` });
   };
 
   return (
@@ -178,6 +295,15 @@ export function TradeJournalPage() {
           >
             <Upload className="w-3.5 h-3.5" />
             <span>Import CSV</span>
+          </button>
+          <button
+            type="button"
+            disabled={filteredTrades.length === 0}
+            onClick={exportJournalCsv}
+            className="h-10 px-4 inline-flex items-center gap-2 rounded-lg bg-[#111827] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export CSV</span>
           </button>
         </div>
       </div>
@@ -228,7 +354,7 @@ export function TradeJournalPage() {
                 {fmtPct(summary.avgEntrySlippagePct, 2)}
               </p>
             </div>
-            <div className="p-4 rounded-xl bg-[#111827] border border-slate-800">
+            <div className="col-span-2 lg:col-span-1 p-4 rounded-xl bg-[#111827] border border-slate-800">
               <p className="text-xs text-slate-400">Sizing Deviations</p>
               <p className="mt-1.5 text-xl font-semibold font-mono tabular-nums text-slate-100">
                 {summary.sizeDeviationCount} <span className="text-xs font-sans text-slate-400">of {summary.totalTrades}</span>
@@ -257,6 +383,74 @@ export function TradeJournalPage() {
               )}
             </div>
           </div>
+
+          {equityCurve.length > 0 && (
+            <section className="p-5 rounded-xl bg-[#111827] border border-slate-800 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-100">Cumulative Journal Performance Curve</h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Chronological realized {curveMode === 'pnl' ? 'net P&L ($)' : 'R-multiple'} progression across closed journal trades
+                  </p>
+                </div>
+                <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#0B0F17] border border-slate-800 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setCurveMode('pnl')}
+                    className={`px-2.5 py-1 rounded font-medium cursor-pointer ${
+                      curveMode === 'pnl' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Realized P&L ($)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCurveMode('r')}
+                    className={`px-2.5 py-1 rounded font-medium cursor-pointer ${
+                      curveMode === 'r' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Cumulative R
+                  </button>
+                </div>
+              </div>
+              <div className="h-[190px] w-full" data-testid="journal-pnl-chart">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={equityCurve} margin={{ top: 6, right: 12, left: 0, bottom: 0 }}>
+                    <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" vertical={false} />
+                    <XAxis dataKey="shortDate" tick={{ fill: '#64748B', fontSize: 10 }} />
+                    <YAxis
+                      orientation="right"
+                      tick={{ fill: '#94A3B8', fontSize: 10 }}
+                      tickFormatter={(v) => (curveMode === 'pnl' ? `$${v}` : `${v}R`)}
+                      width={58}
+                    />
+                    <ReferenceLine y={0} stroke="#334155" />
+                    <Tooltip
+                      contentStyle={{ backgroundColor: '#0E1422', border: '1px solid #334155', fontSize: '12px' }}
+                      formatter={(v: any, name?: any) => [
+                        curveMode === 'pnl' ? fmtSignedCurrency(Number(v)) : `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(2)}R`,
+                        String(name ?? ''),
+                      ]}
+                      labelFormatter={(_l, items) => {
+                        const p = items?.[0]?.payload;
+                        return p ? `${p.label} · ${p.symbol}` : '';
+                      }}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey={curveMode === 'pnl' ? 'cumPnl' : 'cumR'}
+                      name={curveMode === 'pnl' ? 'Cumulative P&L' : 'Cumulative R'}
+                      stroke="#10B981"
+                      fill="rgba(16,185,129,0.18)"
+                      strokeWidth={2}
+                      isAnimationActive={false}
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            </section>
+          )}
         </>
       )}
 
@@ -278,12 +472,17 @@ export function TradeJournalPage() {
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
             <div>
-              <label htmlFor="jt-sym" className="block text-slate-400 mb-1">Symbol</label>
-              <input id="jt-sym" required value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
+              <label className="block text-slate-400 mb-1">Symbol</label>
+              <SingleSymbolPicker
+                value={symbol}
+                buttonLabel={symbol}
+                placeholder="Search or add symbol..."
+                onSelect={(item) => setSymbol(item.symbol)}
+              />
             </div>
             <div>
               <label htmlFor="jt-dir" className="block text-slate-400 mb-1">Direction</label>
-              <select id="jt-dir" value={direction} onChange={(e) => setDirection(e.target.value as any)} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 text-slate-100">
+              <select id="jt-dir" value={direction} onChange={(e) => setDirection(e.target.value as any)} className="w-full h-10 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 text-slate-100">
                 <option value="long">Long</option>
                 <option value="short">Short</option>
               </select>
@@ -333,7 +532,20 @@ export function TradeJournalPage() {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
             <div>
               <label htmlFor="jt-strat" className="block text-slate-400 mb-1">Strategy</label>
-              <input id="jt-strat" value={strategyName} onChange={(e) => setStrategyName(e.target.value)} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 text-slate-100" />
+              <select
+                id="jt-strat"
+                value={strategyName}
+                onChange={(e) => setStrategyName(e.target.value)}
+                className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 text-slate-100"
+              >
+                {(strategiesQuery.data?.strategies ?? []).map((s) => (
+                  <option key={s.id} value={s.name}>{s.name}</option>
+                ))}
+                {!(strategiesQuery.data?.strategies ?? []).some((s) => s.name === strategyName) && (
+                  <option value={strategyName}>{strategyName}</option>
+                )}
+                <option value="Manual Discretionary Swing">Manual Discretionary Swing</option>
+              </select>
             </div>
             <div>
               <label htmlFor="jt-setup" className="block text-slate-400 mb-1">Setup Tag</label>
@@ -411,17 +623,128 @@ export function TradeJournalPage() {
 
       {/* Trade Journal Ledger */}
       <section className="rounded-xl bg-[#111827] border border-slate-800 overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-800">
-          <h2 className="text-sm font-semibold text-slate-100">Recorded Trades ({trades.length})</h2>
+        <div className="px-5 py-4 border-b border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <h2 className="text-sm font-semibold text-slate-100">
+            Recorded Trades ({filteredTrades.length}{filteredTrades.length !== trades.length ? ` of ${trades.length}` : ''})
+          </h2>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="relative w-full sm:w-auto">
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+              <input
+                type="text"
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                aria-label="Search journal trades"
+                placeholder="Search symbol, strategy, notes..."
+                className="h-8 pl-8 pr-3 w-full sm:w-56 rounded-lg bg-[#0B0F17] border border-slate-700 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+            </div>
+
+            <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-[#0B0F17] border border-slate-800">
+              {(['ALL', 'WIN', 'LOSS', 'OPEN'] as const).map((o) => (
+                <button
+                  key={o}
+                  type="button"
+                  onClick={() => setOutcomeFilter(o)}
+                  className={`px-2 py-1 rounded text-[11px] font-medium cursor-pointer ${
+                    outcomeFilter === o ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {o === 'ALL' ? 'All' : o === 'WIN' ? 'Wins' : o === 'LOSS' ? 'Losses' : 'Open'}
+                </button>
+              ))}
+            </div>
+
+            {allMistakeTags.length > 0 && (
+              <select
+                aria-label="Filter by mistake tag"
+                value={mistakeFilter}
+                onChange={(e) => setMistakeFilter(e.target.value)}
+                className="h-8 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 text-xs text-slate-200"
+              >
+                <option value="ALL">All Mistake Tags</option>
+                {allMistakeTags.map((tag) => (
+                  <option key={tag} value={tag}>{tag}</option>
+                ))}
+              </select>
+            )}
+          </div>
         </div>
 
-        {trades.length === 0 ? (
+        {filteredTrades.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-400">
-            No journal entries yet. Log your first trade or import a broker CSV above.
+            {trades.length === 0
+              ? 'No journal entries yet. Log your first trade or import a broker CSV above.'
+              : 'No journal trades match your active search or filter criteria.'}
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
+          <>
+            {/* Mobile Journal Cards */}
+            <div className="md:hidden divide-y divide-slate-800/70">
+              {filteredTrades.map((t) => {
+                const entrySlip = ((t.actual_entry - t.planned_entry) / Math.max(0.01, t.planned_entry)) * 100;
+                return (
+                  <div key={`m-jt-${t.id}`} className="p-4 space-y-2.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-mono text-sm font-semibold text-slate-100">
+                          {t.symbol} <span className="font-sans text-xs font-normal text-slate-400">· {t.direction}</span>
+                        </p>
+                        <p className="text-slate-400 truncate mt-0.5">{t.strategy_name}</p>
+                        <p className="text-[11px] font-mono text-slate-500 mt-0.5">{t.entry_time}</p>
+                      </div>
+                      <div className="text-right font-mono tabular-nums shrink-0">
+                        <p className={`text-sm font-semibold ${t.realized_pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                          {fmtSignedCurrency(t.realized_pnl)}
+                        </p>
+                        <p className="text-[11px] text-slate-300">{t.r_multiple.toFixed(2)}R</p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 p-2.5 rounded-lg bg-[#0B0F17] border border-slate-800 font-mono tabular-nums text-[11px]">
+                      <div>
+                        <span className="text-slate-500 block font-sans">Entry (Plan → Act)</span>
+                        <span className="text-slate-200">{fmtCurrency(t.planned_entry)} → {fmtCurrency(t.actual_entry)}</span>
+                        <span className={`block ${Math.abs(entrySlip) > 0.5 ? 'text-amber-400' : 'text-slate-500'}`}>
+                          Drift {fmtPct(entrySlip, 2, true)}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 block font-sans">Exit / Qty</span>
+                        <span className="text-slate-200">
+                          {t.actual_exit != null ? fmtCurrency(t.actual_exit) : 'Open'} · {t.planned_qty}/{t.actual_qty} sh
+                        </span>
+                        <span className="block text-slate-500">Stop {fmtCurrency(t.stop_price)}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-slate-200">
+                          {t.emotions}
+                          {t.mistakes.length > 0 && (
+                            <span className="text-amber-300"> · {t.mistakes.join(', ')}</span>
+                          )}
+                        </p>
+                        {t.notes && <p className="text-[11px] text-slate-400 mt-1">{t.notes}</p>}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => deleteMutation.mutate(t.id)}
+                        aria-label={`Delete journal trade ${t.symbol}`}
+                        className="min-w-[40px] min-h-[40px] -mr-2 inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-red-400 cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-800 text-slate-400">
                   <th className="py-3 px-4 font-medium">Trade</th>
@@ -435,7 +758,7 @@ export function TradeJournalPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
-                {trades.map((t) => {
+                {filteredTrades.map((t) => {
                   const entrySlip = ((t.actual_entry - t.planned_entry) / Math.max(0.01, t.planned_entry)) * 100;
                   return (
                     <tr key={t.id} className="hover:bg-slate-800/25 align-top">
@@ -506,7 +829,8 @@ export function TradeJournalPage() {
                 })}
               </tbody>
             </table>
-          </div>
+            </div>
+          </>
         )}
       </section>
     </div>

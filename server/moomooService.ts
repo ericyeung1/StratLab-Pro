@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
-import { db, writeAuditLog } from './db';
-import type { OHLCVBar } from '../src/quant/types';
+import { db, writeAuditLog } from './db.ts';
+import type { OHLCVBar } from '../src/quant/types.ts';
 
 // Access tokens and PKCE verifiers live strictly in server memory — never persisted in plaintext or sent to client
 interface InMemoryMoomooAuthState {

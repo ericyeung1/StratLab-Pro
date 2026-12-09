@@ -15,25 +15,27 @@ import {
   storePriceBars,
   verifyPassword,
   writeAuditLog,
-} from './server/db';
-import { getProviderStatuses, invokeAIProvider, type AIProviderId } from './server/aiService';
+} from './server/db.ts';
+import { getProviderStatuses, invokeAIProvider, type AIProviderId } from './server/aiService.ts';
 import {
   connectMoomoo,
   disconnectMoomoo,
   getMoomooStatus,
   incrementMoomooQuota,
   parseOhlcvCsv,
-} from './server/moomooService';
-import { runBacktest } from './src/quant/backtester';
-import { computeAllIndicators, validateOHLCVBars } from './src/quant/indicators';
-import { generateHistoricalBars } from './src/quant/marketDataGenerator';
+} from './server/moomooService.ts';
+import { fetchYahooHistoricalBars } from './server/yahooService.ts';
+import { runBacktest } from './src/quant/backtester.ts';
+import { computeAllIndicators, computeLatestRsRating, computeSMA, validateOHLCVBars } from './src/quant/indicators.ts';
+import { generateHistoricalBars } from './src/quant/marketDataGenerator.ts';
 import {
   runParameterOptimization,
   runWalkForwardValidation,
   simulatePortfolioRisk,
-} from './src/quant/optimizationAndValidation';
-import { parseAndValidateStrategy } from './src/quant/strategySchema';
-import type { AdjustmentType, OHLCVBar, Timeframe } from './src/quant/types';
+} from './src/quant/optimizationAndValidation.ts';
+import { runPortfolioBlend } from './src/quant/portfolioCombiner.ts';
+import { parseAndValidateStrategy } from './src/quant/strategySchema.ts';
+import type { AdjustmentType, OHLCVBar, Timeframe } from './src/quant/types.ts';
 
 // Fast synchronous table creation (<10ms); heavy seed runs right after listen
 initializeSchema();
@@ -58,19 +60,36 @@ app.use('/api', (req, _res, next) => {
   }
 });
 
-// Security headers (iframe-compatible)
-app.use((_req, res, next) => {
+// Security headers & lightweight API timing logs (iframe-compatible, no sensitive payloads logged)
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  if (req.path.startsWith('/api') && req.path !== '/api/health') {
+    const startMs = Date.now();
+    res.on('finish', () => {
+      const durationMs = Date.now() - startMs;
+      if (res.statusCode >= 400 || durationMs >= 300) {
+        console.log(`[API] ${req.method} ${req.path} -> ${res.statusCode} (${durationMs}ms)`);
+      }
+    });
+  }
   next();
 });
 
-// Simple sliding-window rate limiter per IP + bucket
+// Simple sliding-window rate limiter per IP + bucket (with automatic stale-entry pruning)
 const rateBuckets = new Map<string, number[]>();
+const MAX_RATE_BUCKET_KEYS = 500;
 function rateLimit(bucket: string, maxReq: number, windowMs: number) {
   return (req: Request, res: Response, next: NextFunction) => {
     const key = `${bucket}:${req.ip || 'local'}`;
     const now = Date.now();
+    if (rateBuckets.size > MAX_RATE_BUCKET_KEYS) {
+      for (const [k, timestamps] of rateBuckets.entries()) {
+        if (timestamps.length === 0 || now - timestamps[timestamps.length - 1] > windowMs) {
+          rateBuckets.delete(k);
+        }
+      }
+    }
     const hits = (rateBuckets.get(key) ?? []).filter((t) => now - t < windowMs);
     if (hits.length >= maxReq) {
       res.status(429).json({ error: 'Rate limit exceeded. Please wait briefly and try again.' });
@@ -82,7 +101,7 @@ function rateLimit(bucket: string, maxReq: number, windowMs: number) {
   };
 }
 
-// Background job registry (cancellable)
+// Background job registry (cancellable, bounded to most recent 50 jobs)
 interface JobRecord {
   id: string;
   type: 'download' | 'backtest' | 'optimization' | 'validation';
@@ -94,8 +113,13 @@ interface JobRecord {
   cancelled: boolean;
 }
 const jobs = new Map<string, JobRecord>();
+const MAX_TRACKED_JOBS = 50;
 
 function createJob(type: JobRecord['type'], label: string): JobRecord {
+  if (jobs.size >= MAX_TRACKED_JOBS) {
+    const oldestKey = jobs.keys().next().value;
+    if (oldestKey) jobs.delete(oldestKey);
+  }
   const id = crypto.randomBytes(6).toString('hex');
   const job: JobRecord = {
     id,
@@ -168,7 +192,19 @@ function csvCell(val: unknown): string {
 // PUBLIC / AUTH ROUTES
 // ============================================================================
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, liveTradingEnabled: false });
+  let dbOk = false;
+  try {
+    const row = db.prepare(`SELECT 1 as ok`).get() as { ok: number } | undefined;
+    dbOk = row?.ok === 1;
+  } catch {
+    dbOk = false;
+  }
+  res.status(dbOk ? 200 : 503).json({
+    ok: dbOk,
+    dbOk,
+    uptimeSec: Math.floor(process.uptime()),
+    liveTradingEnabled: false,
+  });
 });
 
 app.get('/api/auth/status', (_req, res) => {
@@ -292,7 +328,7 @@ app.get('/api/dashboard', requireAuth, async (_req, res) => {
   const symbols = db
     .prepare(
       `SELECT s.symbol, s.name, s.asset_class, s.leverage_factor,
-              d.timeframe, d.adjustment, d.bar_count, d.start_date, d.end_date, d.missing_bars, d.warnings_json, d.last_updated
+              d.timeframe, d.adjustment, d.provider, d.bar_count, d.start_date, d.end_date, d.missing_bars, d.warnings_json, d.last_updated
        FROM symbols s
        LEFT JOIN datasets d ON d.symbol = s.symbol AND d.timeframe = '1d' AND d.adjustment = 'forward'
        WHERE s.is_deleted = 0
@@ -346,6 +382,45 @@ app.get('/api/dashboard', requireAuth, async (_req, res) => {
     0
   );
 
+  const spyBars = loadPriceBars('SPY', '1d', 'forward');
+  const spyInd = spyBars.length >= 30 ? computeAllIndicators(spyBars) : null;
+  const spyLastIdx = spyBars.length - 1;
+  const spyClose = spyLastIdx >= 0 ? spyBars[spyLastIdx].close : null;
+  const spySma50 = spyInd ? spyInd.sma50[spyLastIdx] : null;
+  const spySma200 = spyInd ? spyInd.sma200[spyLastIdx] : null;
+  const spyAboveSma50 = spyClose !== null && spySma50 !== null ? spyClose > spySma50 : null;
+  const spyAboveSma200 = spyClose !== null && spySma200 !== null ? spyClose > spySma200 : null;
+  const spyEmaUptrend =
+    spyInd && spyInd.ema9[spyLastIdx] !== null && spyInd.ema21[spyLastIdx] !== null
+      ? spyInd.ema9[spyLastIdx]! > spyInd.ema21[spyLastIdx]!
+      : null;
+  const spyRegime = {
+    symbol: 'SPY',
+    close: spyClose,
+    sma50: spySma50,
+    sma200: spySma200,
+    aboveSma50: spyAboveSma50,
+    aboveSma200: spyAboveSma200,
+    emaUptrend: spyEmaUptrend,
+    lastDate: spyLastIdx >= 0 ? spyBars[spyLastIdx].timestamp.slice(0, 10) : null,
+    label:
+      spyAboveSma200 && spyAboveSma50 && spyEmaUptrend
+        ? 'Confirmed Bullish Trend'
+        : spyAboveSma200
+          ? 'Choppy / Pullback in Uptrend'
+          : 'Bearish / Defensive Regime',
+  };
+
+  const todayMs = Date.parse(new Date().toISOString().slice(0, 10));
+  const earningsRows = db.prepare(`SELECT symbol, earnings_date FROM earnings_calendar`).all() as Array<{
+    symbol: string;
+    earnings_date: string;
+  }>;
+  const upcomingEarningsCount = earningsRows.filter((e) => {
+    const diffDays = Math.round((Date.parse(e.earnings_date) - todayMs) / 86_400_000);
+    return diffDays >= 0 && diffDays <= 10;
+  }).length;
+
   res.json({
     moomoo,
     aiProviders: getProviderStatuses(),
@@ -353,6 +428,8 @@ app.get('/api/dashboard', requireAuth, async (_req, res) => {
     recentBacktests,
     strategies,
     paperOrders,
+    spyRegime,
+    upcomingEarningsCount,
     portfolioRisk: {
       accountEquity: equity,
       openPositionsCount: paperOrders.length,
@@ -370,6 +447,16 @@ app.get('/api/dashboard', requireAuth, async (_req, res) => {
 // SYMBOLS & MARKET DATA
 // ============================================================================
 app.get('/api/symbols', requireAuth, (_req, res) => {
+  const spyBars = loadPriceBars('SPY', '1d', 'forward');
+  const earningsRows = db.prepare(`SELECT symbol, earnings_date, timing, notes FROM earnings_calendar`).all() as Array<{
+    symbol: string;
+    earnings_date: string;
+    timing: string;
+    notes: string;
+  }>;
+  const earningsMap = new Map(earningsRows.map((e) => [e.symbol.toUpperCase(), e]));
+  const todayMs = Date.parse(new Date().toISOString().slice(0, 10));
+
   const rows = db
     .prepare(
       `SELECT s.*, d.start_date, d.end_date, d.bar_count, d.missing_bars, d.duplicate_bars, d.warnings_json, d.last_updated, d.provider
@@ -379,10 +466,23 @@ app.get('/api/symbols', requireAuth, (_req, res) => {
        ORDER BY s.symbol ASC`
     )
     .all()
-    .map((r: any) => ({
-      ...r,
-      warnings: r.warnings_json ? JSON.parse(r.warnings_json) : [],
-    }));
+    .map((r: any) => {
+      const symBars = loadPriceBars(r.symbol, '1d', 'forward');
+      const rs = r.symbol === 'SPY' ? { rsRating: 50, rel63dPct: 0 } : computeLatestRsRating(symBars, spyBars);
+      const earn = earningsMap.get(String(r.symbol).toUpperCase());
+      const daysToEarnings = earn
+        ? Math.round((Date.parse(earn.earnings_date) - todayMs) / 86_400_000)
+        : null;
+      return {
+        ...r,
+        warnings: r.warnings_json ? JSON.parse(r.warnings_json) : [],
+        rs_rating: rs.rsRating,
+        rel_63d_pct: rs.rel63dPct,
+        earnings_date: earn?.earnings_date ?? null,
+        earnings_timing: earn?.timing ?? null,
+        days_to_earnings: daysToEarnings,
+      };
+    });
   res.json({ symbols: rows });
 });
 
@@ -435,7 +535,7 @@ const DownloadDataSchema = z.object({
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default('2026-12-01'),
 });
 
-app.post('/api/data/download', requireAuth, rateLimit('data', 40, 60_000), (req: AuthedRequest, res) => {
+app.post('/api/data/download', requireAuth, rateLimit('data', 40, 60_000), async (req: AuthedRequest, res) => {
   const parsed = DownloadDataSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid download parameters' });
@@ -444,19 +544,44 @@ app.post('/api/data/download', requireAuth, rateLimit('data', 40, 60_000), (req:
   const { symbol, timeframe, adjustment, provider, startDate, endDate } = parsed.data;
   const job = createJob('download', `Sync ${symbol} (${timeframe}, ${adjustment})`);
 
-  const bars = generateHistoricalBars(symbol, timeframe as Timeframe, startDate, endDate, adjustment as AdjustmentType);
-  const providerLabel = provider === 'moomoo' ? 'MoomooProvider (Cached)' : 'YahooProvider (Fallback)';
+  let bars: OHLCVBar[];
+  let providerLabel: string;
+  let liveSource = false;
+  let fallbackNote: string | undefined;
+
+  if (provider === 'yahoo') {
+    const yahoo = await fetchYahooHistoricalBars(symbol, timeframe as Timeframe, adjustment as AdjustmentType);
+    if (yahoo.ok && yahoo.bars.length >= 5) {
+      bars = yahoo.bars;
+      providerLabel = yahoo.providerLabel;
+      liveSource = true;
+    } else {
+      bars = generateHistoricalBars(symbol, timeframe as Timeframe, startDate, endDate, adjustment as AdjustmentType);
+      providerLabel = 'YahooProvider (Local Cache Fallback)';
+      fallbackNote = yahoo.warning;
+    }
+  } else {
+    bars = generateHistoricalBars(symbol, timeframe as Timeframe, startDate, endDate, adjustment as AdjustmentType);
+    providerLabel = 'MoomooProvider (Cached)';
+    incrementMoomooQuota(1);
+  }
+
   storePriceBars(symbol, timeframe as Timeframe, adjustment as AdjustmentType, bars, providerLabel);
-  if (provider === 'moomoo') incrementMoomooQuota(1);
 
   job.progressPct = 100;
   job.status = 'completed';
   job.finishedAt = new Date().toISOString();
 
   const quality = validateOHLCVBars(symbol, timeframe as Timeframe, adjustment as AdjustmentType, bars);
-  writeAuditLog(req.user!.username, 'data.download', symbol, { timeframe, adjustment, provider, bars: bars.length });
+  writeAuditLog(req.user!.username, 'data.download', symbol, {
+    timeframe,
+    adjustment,
+    provider,
+    liveSource,
+    bars: bars.length,
+  });
 
-  res.json({ job, quality });
+  res.json({ job, quality, providerLabel, liveSource, fallbackNote });
 });
 
 app.post('/api/data/import-csv', requireAuth, (req: AuthedRequest, res) => {
@@ -848,6 +973,7 @@ app.post('/api/backtests', requireAuth, (req: AuthedRequest, res) => {
     barsBySymbol[sym] = loadPriceBars(sym, parsedSpec.spec.timeframe, 'forward');
   }
 
+  const spyBars = loadPriceBars('SPY', '1d', 'forward');
   const result = runBacktest(
     {
       strategySpec: parsedSpec.spec,
@@ -859,6 +985,7 @@ app.post('/api/backtests', requireAuth, (req: AuthedRequest, res) => {
       slippageBps: d.slippageBps,
       sameBarResolution: d.sameBarResolution,
       seed: d.seed,
+      benchmarkBars: spyBars,
     },
     barsBySymbol
   );
@@ -1054,6 +1181,7 @@ app.post('/api/optimizations', requireAuth, (req: AuthedRequest, res) => {
         slippageBps: d.slippageBps,
         sameBarResolution: 'stop_first',
         seed: 42,
+        benchmarkBars: loadPriceBars('SPY', '1d', 'forward'),
       },
       paramXName: d.paramXName,
       xValues: d.xValues,
@@ -1199,6 +1327,7 @@ app.post('/api/validations', requireAuth, (req: AuthedRequest, res) => {
         slippageBps: d.slippageBps,
         sameBarResolution: 'stop_first',
         seed: 42,
+        benchmarkBars: loadPriceBars('SPY', '1d', 'forward'),
       },
       mode: d.mode,
       trainDays: d.trainDays,
@@ -1383,51 +1512,7 @@ app.get('/api/risk/portfolio', requireAuth, (_req, res) => {
   });
 });
 
-app.get('/api/paper-orders', requireAuth, (_req, res) => {
-  res.json({ orders: db.prepare(`SELECT * FROM paper_orders ORDER BY created_at DESC`).all() });
-});
 
-app.post('/api/paper-orders', requireAuth, (req: AuthedRequest, res) => {
-  const schema = z.object({
-    symbol: z.string().trim().toUpperCase().min(1).max(10),
-    direction: z.enum(['long', 'short']).default('long'),
-    strategyName: z.string().trim().min(1).max(120),
-    entryPrice: z.number().positive(),
-    shares: z.number().int().positive(),
-    stopPrice: z.number().positive(),
-    targetPrice: z.number().positive().optional(),
-    leverageFactor: z.number().min(1).max(5).default(1),
-  });
-  const parsed = schema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid paper order' });
-    return;
-  }
-  const d = parsed.data;
-  const ins = db
-    .prepare(
-      `INSERT INTO paper_orders (symbol, direction, strategy_name, entry_date, entry_price, current_price, shares, stop_price, target_price, leverage_factor, status)
-       VALUES (?, ?, ?, date('now'), ?, ?, ?, ?, ?, ?, 'OPEN')`
-    )
-    .run(
-      d.symbol,
-      d.direction,
-      d.strategyName,
-      d.entryPrice,
-      d.entryPrice,
-      d.shares,
-      d.stopPrice,
-      d.targetPrice ?? null,
-      d.leverageFactor
-    );
-  writeAuditLog(req.user!.username, 'paper_orders.create', String(ins.lastInsertRowid), { symbol: d.symbol });
-  res.status(201).json({ id: Number(ins.lastInsertRowid) });
-});
-
-app.delete('/api/paper-orders/:id', requireAuth, (req, res) => {
-  db.prepare(`UPDATE paper_orders SET status = 'CLOSED' WHERE id = ?`).run(Number(req.params.id));
-  res.json({ ok: true });
-});
 
 // ============================================================================
 // TRADE JOURNAL
@@ -1706,6 +1791,776 @@ app.post('/api/journal/import', requireAuth, (req: AuthedRequest, res) => {
 });
 
 // ============================================================================
+// DAILY SIGNAL SCANNER, PAPER BLOTTER & PORTFOLIO CORRELATION
+// ============================================================================
+app.post('/api/scanner/run', requireAuth, (req: AuthedRequest, res) => {
+  const schema = z.object({
+    strategyIds: z.array(z.number().int().positive()).optional(),
+    symbols: z.array(z.string().trim().toUpperCase().min(1).max(10)).optional(),
+  });
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid scanner parameters.' });
+    return;
+  }
+
+  const settings = db.prepare(`SELECT * FROM settings WHERE id = 1`).get() as any;
+  const accountEquity = Number(settings?.default_initial_capital || 25000);
+  const defaultRiskPct = Number(settings?.default_risk_per_trade_pct || 1.0);
+
+  const stratRows = (
+    parsed.data.strategyIds?.length
+      ? db
+          .prepare(
+            `SELECT s.id, s.name, s.status, s.universe_json,
+                    (SELECT spec_yaml FROM strategy_versions v WHERE v.strategy_id = s.id ORDER BY version_number DESC LIMIT 1) as latest_yaml
+             FROM strategies s WHERE s.is_archived = 0 AND s.id IN (${parsed.data.strategyIds.map(() => '?').join(',')})`
+          )
+          .all(...parsed.data.strategyIds)
+      : db
+          .prepare(
+            `SELECT s.id, s.name, s.status, s.universe_json,
+                    (SELECT spec_yaml FROM strategy_versions v WHERE v.strategy_id = s.id ORDER BY version_number DESC LIMIT 1) as latest_yaml
+             FROM strategies s WHERE s.is_archived = 0 ORDER BY s.updated_at DESC`
+          )
+          .all()
+  ) as Array<{ id: number; name: string; status: string; universe_json: string; latest_yaml: string }>;
+
+  const symbolRows = db
+    .prepare(`SELECT symbol, name, asset_class, leverage_factor FROM symbols WHERE is_deleted = 0 ORDER BY symbol ASC`)
+    .all() as Array<{ symbol: string; name: string; asset_class: string; leverage_factor: number }>;
+
+  const targetSymbols =
+    parsed.data.symbols && parsed.data.symbols.length > 0
+      ? parsed.data.symbols
+      : symbolRows.map((s) => s.symbol);
+
+  const symbolMetaMap = new Map(symbolRows.map((s) => [s.symbol, s]));
+  const settingsRow = db.prepare(`SELECT earnings_blackout_days FROM settings WHERE id = 1`).get() as any;
+  const earningsBlackoutDays = Number(settingsRow?.earnings_blackout_days ?? 5);
+  const earningsRows = db.prepare(`SELECT symbol, earnings_date, timing FROM earnings_calendar`).all() as Array<{
+    symbol: string;
+    earnings_date: string;
+    timing: string;
+  }>;
+  const earningsMap = new Map(earningsRows.map((e) => [e.symbol.toUpperCase(), e]));
+  const todayMs = Date.parse(new Date().toISOString().slice(0, 10));
+
+  // Broad-market regime context using SPY
+  const spyBars = loadPriceBars('SPY', '1d', 'forward');
+  const spyInd = spyBars.length >= 30 ? computeAllIndicators(spyBars) : null;
+  const spyLastIdx = spyBars.length - 1;
+  const spyClose = spyLastIdx >= 0 ? spyBars[spyLastIdx].close : null;
+  const spySma50 = spyInd ? spyInd.sma50[spyLastIdx] : null;
+  const spySma200 = spyInd ? spyInd.sma200[spyLastIdx] : null;
+  const spyEma9 = spyInd ? spyInd.ema9[spyLastIdx] : null;
+  const spyEma21 = spyInd ? spyInd.ema21[spyLastIdx] : null;
+  const spyAboveSma50 = spyClose !== null && spySma50 !== null ? spyClose > spySma50 : true;
+  const spyAboveSma200 = spyClose !== null && spySma200 !== null ? spyClose > spySma200 : true;
+  const spyEmaUptrend = spyEma9 !== null && spyEma21 !== null ? spyEma9 > spyEma21 : true;
+  const spyCloses = spyBars.map((b) => b.close);
+  const latestSpySma = (period: number): number | null => {
+    if (!spyInd) return null;
+    if (period === 50) return spySma50;
+    if (period === 200) return spySma200;
+    const arr = computeSMA(spyCloses, period);
+    return arr[arr.length - 1] ?? null;
+  };
+  const spyRegime = {
+    symbol: 'SPY',
+    close: spyClose,
+    sma50: spySma50,
+    sma200: spySma200,
+    aboveSma50: spyAboveSma50,
+    aboveSma200: spyAboveSma200,
+    emaUptrend: spyEmaUptrend,
+    label:
+      spyAboveSma200 && spyAboveSma50 && spyEmaUptrend
+        ? 'Confirmed Bullish Trend'
+        : spyAboveSma200
+          ? 'Choppy / Pullback in Uptrend'
+          : 'Bearish / Defensive Regime',
+  };
+
+  const signals: Array<{
+    symbol: string;
+    symbolName: string;
+    assetClass: string;
+    leverageFactor: number;
+    strategyId: number;
+    strategyName: string;
+    strategyStatus: string;
+    direction: 'long' | 'short';
+    signalType: 'ENTRY' | 'WATCH' | 'EXIT' | 'NEUTRAL';
+    matchedRules: string[];
+    totalEntryRules: number;
+    scorePct: number;
+    lastDate: string;
+    lastClose: number;
+    change1dPct: number;
+    rsi14: number | null;
+    stochK: number | null;
+    macdHist: number | null;
+    atr14: number | null;
+    rsRating: number | null;
+    earningsDate: string | null;
+    daysToEarnings: number | null;
+    earningsRisk: boolean;
+    suggestedStop: number;
+    suggestedTarget: number;
+    suggestedShares: number;
+    riskDollar: number;
+  }> = [];
+
+  for (const sym of targetSymbols) {
+    const bars = loadPriceBars(sym, '1d', 'forward');
+    if (bars.length < 30) continue;
+    const ind = computeAllIndicators(bars);
+    const closes = bars.map((b) => b.close);
+    const rsInfo = sym === 'SPY' ? { rsRating: 50, rel63dPct: 0 } : computeLatestRsRating(bars, spyBars);
+    const earn = earningsMap.get(sym.toUpperCase());
+    const daysToEarnings = earn
+      ? Math.round((Date.parse(earn.earnings_date) - todayMs) / 86_400_000)
+      : null;
+    const earningsRisk =
+      daysToEarnings !== null && daysToEarnings >= 0 && daysToEarnings <= earningsBlackoutDays;
+
+    const latestSma = (period: number): number | null => {
+      if (period === 50) return ind.sma50[bars.length - 1];
+      if (period === 200) return ind.sma200[bars.length - 1];
+      const arr = computeSMA(closes, period);
+      return arr[arr.length - 1] ?? null;
+    };
+    const i = bars.length - 1;
+    const bar = bars[i];
+    const prevBar = bars[i - 1];
+    const change1dPct = prevBar ? ((bar.close - prevBar.close) / prevBar.close) * 100 : 0;
+    const meta = symbolMetaMap.get(sym);
+
+    for (const st of stratRows) {
+      const parsedSpec = parseAndValidateStrategy(st.latest_yaml || '');
+      if (!parsedSpec.valid || !parsedSpec.spec) continue;
+      const spec = parsedSpec.spec;
+
+      const matchedRules: string[] = [];
+      const entryRules = spec.entry.require_all ?? [];
+      for (const r of entryRules) {
+        if (r.stoch_k_crosses_above !== undefined) {
+          const pk = ind.stochK[i - 1];
+          const ck = ind.stochK[i];
+          if (pk !== null && ck !== null && pk <= r.stoch_k_crosses_above && ck > r.stoch_k_crosses_above) {
+            matchedRules.push(`Stoch %K crossed > ${r.stoch_k_crosses_above}`);
+          } else if (ck !== null && ck <= r.stoch_k_crosses_above + 8) {
+            matchedRules.push(`Stoch %K near oversold (${ck.toFixed(1)})`);
+          }
+        }
+        if (r.close_above_ema !== undefined) {
+          const emaVal = r.close_above_ema <= 12 ? ind.ema9[i] : ind.ema21[i];
+          if (emaVal !== null && bar.close > emaVal) {
+            matchedRules.push(`Close > EMA ${r.close_above_ema}`);
+          }
+        }
+        if (r.close_above_sma !== undefined) {
+          const smaVal = latestSma(r.close_above_sma);
+          if (smaVal !== null && bar.close > smaVal) {
+            matchedRules.push(`Close > SMA ${r.close_above_sma}`);
+          }
+        }
+        if (r.close_below_sma !== undefined) {
+          const smaVal = latestSma(r.close_below_sma);
+          if (smaVal !== null && bar.close < smaVal) {
+            matchedRules.push(`Close < SMA ${r.close_below_sma}`);
+          }
+        }
+        if (r.macd_histogram_turns_positive) {
+          const pm = ind.macdHist[i - 1];
+          const cm = ind.macdHist[i];
+          if (pm !== null && cm !== null && ((pm <= 0 && cm > 0) || (cm > pm && cm > -bar.close * 0.012))) {
+            matchedRules.push('MACD histogram rising');
+          }
+        }
+        if (r.rsi_below !== undefined) {
+          const rv = ind.rsi14[i];
+          if (rv !== null && rv < r.rsi_below) {
+            matchedRules.push(`RSI(14) ${rv.toFixed(1)} < ${r.rsi_below}`);
+          }
+        }
+        if (r.rsi2_below !== undefined) {
+          const r2 = ind.rsi2[i];
+          if (r2 !== null && r2 < r.rsi2_below) {
+            matchedRules.push(`RSI(2) ${r2.toFixed(1)} < ${r.rsi2_below}`);
+          }
+        }
+        if (r.adx_above !== undefined) {
+          const adx = ind.adx14[i];
+          if (adx !== null && adx > r.adx_above) {
+            matchedRules.push(`ADX(14) ${adx.toFixed(1)} > ${r.adx_above}`);
+          }
+        }
+        if (r.price_breaks_donchian_high !== undefined) {
+          const highN = Math.max(...bars.slice(Math.max(0, i - r.price_breaks_donchian_high), i).map((b) => b.high));
+          if (bar.close >= highN * 0.985) {
+            matchedRules.push(`Near/above ${r.price_breaks_donchian_high}d high`);
+          }
+        }
+        if (r.ema_fast_above_slow !== undefined) {
+          const fast = ind.ema9[i];
+          const slow = ind.ema21[i];
+          if (fast !== null && slow !== null && (r.ema_fast_above_slow ? fast > slow : fast < slow)) {
+            matchedRules.push(r.ema_fast_above_slow ? 'EMA-9 > EMA-21 uptrend' : 'EMA-9 < EMA-21');
+          }
+        }
+        if (r.volume_above_sma_mult !== undefined) {
+          const vs = ind.volSma20[i];
+          if (vs !== null && vs > 0 && bar.volume >= vs * r.volume_above_sma_mult) {
+            matchedRules.push(`Vol ${(bar.volume / vs).toFixed(2)}× > ${r.volume_above_sma_mult}×`);
+          }
+        }
+        if (r.prior_momentum_min_pct !== undefined) {
+          const baseShort = bars[Math.max(0, i - 21)]?.close ?? 0;
+          const baseMed = bars[Math.max(0, i - 63)]?.close ?? 0;
+          const bestRet = Math.max(
+            baseShort > 0 ? ((bar.close - baseShort) / baseShort) * 100 : -999,
+            baseMed > 0 ? ((bar.close - baseMed) / baseMed) * 100 : -999
+          );
+          if (bestRet >= r.prior_momentum_min_pct) {
+            matchedRules.push(`Prior momentum +${bestRet.toFixed(1)}%`);
+          }
+        }
+        if (r.volatility_contraction_max_ratio !== undefined && i >= 20) {
+          let shortSum = 0;
+          let longSum = 0;
+          for (let k = i - 4; k <= i; k++) shortSum += bars[k].high - bars[k].low;
+          for (let k = i - 19; k <= i; k++) longSum += bars[k].high - bars[k].low;
+          const ratio = longSum > 0 ? (shortSum / 5) / (longSum / 20) : 99;
+          if (ratio <= r.volatility_contraction_max_ratio) {
+            matchedRules.push(`Tight range (${ratio.toFixed(2)}×)`);
+          }
+        }
+        if (r.market_above_sma !== undefined && spyClose !== null) {
+          const mSma = latestSpySma(r.market_above_sma);
+          if (mSma !== null && spyClose > mSma) {
+            matchedRules.push(`SPY > SMA ${r.market_above_sma}`);
+          }
+        }
+        if (r.market_ema_uptrend !== undefined) {
+          if (r.market_ema_uptrend ? spyEmaUptrend : !spyEmaUptrend) {
+            matchedRules.push(r.market_ema_uptrend ? 'SPY EMA-9 > EMA-21' : 'SPY EMA-9 < EMA-21');
+          }
+        }
+        if (r.min_rs_rating !== undefined && rsInfo.rsRating !== null && rsInfo.rsRating >= r.min_rs_rating) {
+          matchedRules.push(`RS ${rsInfo.rsRating} >= ${r.min_rs_rating}`);
+        }
+      }
+
+      // Check exit alert
+      let exitTriggered = false;
+      const pm = ind.macdHist[i - 1];
+      const cm = ind.macdHist[i];
+      const ck = ind.stochK[i];
+      const rv = ind.rsi14[i];
+      const r2Now = ind.rsi2[i];
+      const ema9Now = ind.ema9[i];
+      const exitRules = spec.exit.any_of ?? [];
+      const hasCloseBelowEmaExit = exitRules.some((er) => er.close_below_ema !== undefined);
+      const closeBelowSmaExit = exitRules.find((er) => er.close_below_sma !== undefined)?.close_below_sma;
+      const closeAboveSmaExit = exitRules.find((er) => er.close_above_sma !== undefined)?.close_above_sma;
+      const rsi2AboveExit = exitRules.find((er) => er.rsi2_above !== undefined)?.rsi2_above;
+      const donchianLowExit = exitRules.find((er) => er.price_breaks_donchian_low !== undefined)?.price_breaks_donchian_low;
+      if (
+        (pm !== null && cm !== null && pm >= 0 && cm < 0) ||
+        (ck !== null && ck > 88) ||
+        (rv !== null && rv > 74) ||
+        (hasCloseBelowEmaExit && ema9Now !== null && bar.close < ema9Now) ||
+        (closeBelowSmaExit !== undefined && (latestSma(closeBelowSmaExit) ?? Infinity) > bar.close) ||
+        (closeAboveSmaExit !== undefined && (latestSma(closeAboveSmaExit) ?? Infinity) < bar.close) ||
+        (rsi2AboveExit !== undefined && r2Now !== null && r2Now > rsi2AboveExit) ||
+        (donchianLowExit !== undefined &&
+          bar.close < Math.min(...bars.slice(Math.max(0, i - donchianLowExit), i).map((b) => b.low)))
+      ) {
+        exitTriggered = true;
+      }
+
+      const totalRules = Math.max(1, entryRules.length);
+      const scorePct = Math.min(100, Math.round((matchedRules.length / totalRules) * 100));
+      const signalType: 'ENTRY' | 'WATCH' | 'EXIT' | 'NEUTRAL' =
+        scorePct === 100
+          ? 'ENTRY'
+          : scorePct >= 50
+            ? 'WATCH'
+            : exitTriggered
+              ? 'EXIT'
+              : 'NEUTRAL';
+
+      const stopPct = (spec.risk.stop_loss_pct || 8) / 100;
+      const suggestedStop = Number((bar.close * (1 - stopPct)).toFixed(2));
+      const suggestedTarget = Number((bar.close * (1 + stopPct * 1.8)).toFixed(2));
+      const riskBudget = (accountEquity * defaultRiskPct) / 100;
+      const maxPosDollar = (accountEquity * (spec.risk.max_position_pct_equity || 20)) / 100;
+      const rawShares = Math.floor(riskBudget / Math.max(0.25, bar.close - suggestedStop));
+      const cappedShares = Math.max(1, Math.min(rawShares, Math.floor(maxPosDollar / Math.max(0.5, bar.close))));
+
+      signals.push({
+        symbol: sym,
+        symbolName: meta?.name ?? sym,
+        assetClass: meta?.asset_class ?? 'Equity',
+        leverageFactor: meta?.leverage_factor ?? 1,
+        strategyId: st.id,
+        strategyName: st.name,
+        strategyStatus: st.status,
+        direction: spec.direction === 'short' ? 'short' : 'long',
+        signalType,
+        matchedRules,
+        totalEntryRules: totalRules,
+        scorePct,
+        lastDate: bar.timestamp,
+        lastClose: bar.close,
+        change1dPct: Number(change1dPct.toFixed(2)),
+        rsi14: ind.rsi14[i] !== null ? Number(ind.rsi14[i]!.toFixed(1)) : null,
+        stochK: ind.stochK[i] !== null ? Number(ind.stochK[i]!.toFixed(1)) : null,
+        macdHist: ind.macdHist[i] !== null ? Number(ind.macdHist[i]!.toFixed(3)) : null,
+        atr14: ind.atr14[i] !== null ? Number(ind.atr14[i]!.toFixed(2)) : null,
+        rsRating: rsInfo.rsRating,
+        earningsDate: earn?.earnings_date ?? null,
+        daysToEarnings,
+        earningsRisk,
+        suggestedStop,
+        suggestedTarget,
+        suggestedShares: cappedShares,
+        riskDollar: Number(((bar.close - suggestedStop) * cappedShares).toFixed(2)),
+      });
+    }
+  }
+
+  const orderRank: Record<string, number> = { ENTRY: 0, WATCH: 1, EXIT: 2, NEUTRAL: 3 };
+  signals.sort((a, b) => orderRank[a.signalType] - orderRank[b.signalType] || b.scorePct - a.scorePct);
+
+  res.json({
+    scannedAt: new Date().toISOString(),
+    accountEquity,
+    defaultRiskPct,
+    earningsBlackoutDays,
+    spyRegime,
+    signals,
+  });
+});
+
+// ============================================================================
+// EARNINGS CALENDAR (EARNINGS GAP GUARD) & MULTI-STRATEGY PORTFOLIO COMBINER
+// ============================================================================
+app.get('/api/earnings', requireAuth, (_req, res) => {
+  const rows = db
+    .prepare(`SELECT id, symbol, earnings_date, timing, notes, updated_at FROM earnings_calendar ORDER BY earnings_date ASC`)
+    .all();
+  res.json({ earnings: rows });
+});
+
+app.post('/api/earnings', requireAuth, (req: AuthedRequest, res) => {
+  const schema = z.object({
+    symbol: z.string().trim().toUpperCase().regex(/^[A-Z0-9.-]{1,10}$/, 'Invalid ticker symbol'),
+    earnings_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'earnings_date must be YYYY-MM-DD'),
+    timing: z.enum(['BMO', 'AMC', 'TBD']).default('AMC'),
+    notes: z.string().max(240).optional().default(''),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid earnings entry' });
+    return;
+  }
+  const d = parsed.data;
+  db.prepare(
+    `INSERT INTO earnings_calendar (symbol, earnings_date, timing, notes, updated_at)
+     VALUES (?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(symbol) DO UPDATE SET
+       earnings_date = excluded.earnings_date,
+       timing = excluded.timing,
+       notes = excluded.notes,
+       updated_at = datetime('now')`
+  ).run(d.symbol, d.earnings_date, d.timing, d.notes);
+  writeAuditLog(req.user!.username, 'earnings.upsert', d.symbol, { earnings_date: d.earnings_date });
+  res.json({ ok: true });
+});
+
+app.delete('/api/earnings/:symbol', requireAuth, (req: AuthedRequest, res) => {
+  const sym = String(req.params.symbol || '').trim().toUpperCase();
+  if (!/^[A-Z0-9.-]{1,10}$/.test(sym)) {
+    res.status(400).json({ error: 'Invalid symbol' });
+    return;
+  }
+  db.prepare(`DELETE FROM earnings_calendar WHERE symbol = ?`).run(sym);
+  writeAuditLog(req.user!.username, 'earnings.delete', sym, {});
+  res.json({ ok: true });
+});
+
+app.post('/api/portfolio/combine', requireAuth, (req: AuthedRequest, res) => {
+  const schema = z.object({
+    allocations: z
+      .array(
+        z.object({
+          strategyId: z.number().int().positive(),
+          weightPct: z.number().min(1).max(100),
+          symbols: z.array(z.string().min(1).max(10)).optional(),
+        })
+      )
+      .min(2, 'Select at least 2 strategies to build a blended portfolio')
+      .max(6, 'Maximum 6 strategies per portfolio blend'),
+    startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    initialCapital: z.number().min(1000).max(50_000_000).default(25000),
+    commissionPerShare: z.number().min(0).max(1).default(0.005),
+    slippageBps: z.number().min(0).max(200).default(5),
+    applyMarketRegimeGate: z.boolean().optional().default(false),
+    marketRegimeSma: z.number().int().min(20).max(250).optional().default(200),
+    applyScaleOutRunner: z.boolean().optional().default(false),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid portfolio blend request' });
+    return;
+  }
+  const d = parsed.data;
+  if (d.startDate >= d.endDate) {
+    res.status(400).json({ error: 'startDate must be earlier than endDate.' });
+    return;
+  }
+
+  const items: Array<{
+    strategyId: number;
+    strategyName: string;
+    spec: any;
+    symbols: string[];
+    weightPct: number;
+  }> = [];
+  const allSyms = new Set<string>(['SPY']);
+
+  for (const alloc of d.allocations) {
+    const st = db
+      .prepare(
+        `SELECT s.id, s.name, sv.spec_yaml
+         FROM strategies s
+         JOIN strategy_versions sv ON sv.strategy_id = s.id AND sv.version_number = s.current_version
+         WHERE s.id = ?`
+      )
+      .get(alloc.strategyId) as { id: number; name: string; spec_yaml: string } | undefined;
+    if (!st) continue;
+    const specRes = parseAndValidateStrategy(st.spec_yaml);
+    if (!specRes.valid || !specRes.spec) continue;
+    const syms = alloc.symbols && alloc.symbols.length > 0 ? alloc.symbols : specRes.spec.universe;
+    syms.forEach((s) => allSyms.add(s));
+    items.push({
+      strategyId: st.id,
+      strategyName: st.name,
+      spec: specRes.spec,
+      symbols: syms,
+      weightPct: alloc.weightPct,
+    });
+  }
+
+  if (items.length < 2) {
+    res.status(400).json({ error: 'At least 2 valid strategies are required for portfolio blending.' });
+    return;
+  }
+
+  const barsBySymbol: Record<string, OHLCVBar[]> = {};
+  for (const sym of allSyms) {
+    barsBySymbol[sym] = loadPriceBars(sym, '1d', 'forward');
+  }
+
+  const result = runPortfolioBlend(
+    {
+      items,
+      startDate: d.startDate,
+      endDate: d.endDate,
+      initialCapital: d.initialCapital,
+      commissionPerShare: d.commissionPerShare,
+      slippageBps: d.slippageBps,
+      applyMarketRegimeGate: d.applyMarketRegimeGate,
+      marketRegimeSma: d.marketRegimeSma,
+      applyScaleOutRunner: d.applyScaleOutRunner,
+    },
+    barsBySymbol,
+    barsBySymbol['SPY']
+  );
+
+  writeAuditLog(req.user!.username, 'portfolio.combine', 'portfolio', {
+    strategies: items.map((i) => i.strategyName),
+    applyMarketRegimeGate: d.applyMarketRegimeGate,
+    applyScaleOutRunner: d.applyScaleOutRunner,
+  });
+
+  res.json({ result });
+});
+
+app.get('/api/paper-orders', requireAuth, (_req, res) => {
+  const rows = db
+    .prepare(`SELECT * FROM paper_orders ORDER BY CASE WHEN status = 'OPEN' THEN 0 ELSE 1 END, entry_date DESC, id DESC`)
+    .all() as any[];
+
+  const enriched = rows.map((po) => {
+    let latestClose = Number(po.current_price);
+    if (po.status === 'OPEN') {
+      const last = db
+        .prepare(`SELECT close FROM price_bars WHERE symbol = ? AND timeframe = '1d' AND adjustment = 'forward' ORDER BY timestamp DESC LIMIT 1`)
+        .get(po.symbol) as { close: number } | undefined;
+      if (last?.close) latestClose = last.close;
+    }
+    const unrealizedPnl =
+      (po.direction === 'long' ? latestClose - po.entry_price : po.entry_price - latestClose) * po.shares;
+    const stopRiskDollar = Math.max(0, Math.abs(latestClose - po.stop_price)) * po.shares;
+    return {
+      ...po,
+      current_price: Number(latestClose.toFixed(2)),
+      unrealized_pnl: Number(unrealizedPnl.toFixed(2)),
+      stop_risk_dollar: Number(stopRiskDollar.toFixed(2)),
+    };
+  });
+
+  res.json({ orders: enriched, liveTradingEnabled: false });
+});
+
+app.post('/api/paper-orders', requireAuth, (req: AuthedRequest, res) => {
+  const raw = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const normalized = {
+    symbol: raw.symbol,
+    direction: raw.direction ?? 'long',
+    strategy_name: raw.strategy_name ?? raw.strategyName ?? 'Manual Paper Trade',
+    entry_price: raw.entry_price ?? raw.entryPrice,
+    shares: raw.shares,
+    stop_price: raw.stop_price ?? raw.stopPrice,
+    target_price: raw.target_price ?? raw.targetPrice ?? null,
+    leverage_factor: raw.leverage_factor ?? raw.leverageFactor ?? 1,
+  };
+  const schema = z.object({
+    symbol: z.string().trim().toUpperCase().min(1).max(10),
+    direction: z.enum(['long', 'short']).default('long'),
+    strategy_name: z.string().trim().min(1).max(120).default('Manual Paper Trade'),
+    entry_price: z.number().positive(),
+    shares: z.number().int().positive(),
+    stop_price: z.number().positive(),
+    target_price: z.number().positive().nullable().optional(),
+    leverage_factor: z.number().min(1).max(5).default(1),
+  });
+  const parsed = schema.safeParse(normalized);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid paper order fields.' });
+    return;
+  }
+  const d = parsed.data;
+  const entryDate = new Date().toISOString().slice(0, 10);
+  const result = db
+    .prepare(
+      `INSERT INTO paper_orders (symbol, direction, strategy_name, entry_date, entry_price, current_price, shares, stop_price, target_price, leverage_factor, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN')`
+    )
+    .run(
+      d.symbol,
+      d.direction,
+      d.strategy_name,
+      entryDate,
+      d.entry_price,
+      d.entry_price,
+      d.shares,
+      d.stop_price,
+      d.target_price ?? null,
+      d.leverage_factor
+    );
+  writeAuditLog(req.user!.username, 'paper_order.create', d.symbol, { shares: d.shares, entry: d.entry_price });
+  res.status(201).json({ id: Number(result.lastInsertRowid), liveTradingEnabled: false });
+});
+
+app.patch('/api/paper-orders/:id', requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const schema = z.object({
+    stop_price: z.number().positive().optional(),
+    target_price: z.number().positive().nullable().optional(),
+    shares: z.number().int().positive().optional(),
+    current_price: z.number().positive().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid paper order update.' });
+    return;
+  }
+  const existing = db.prepare(`SELECT * FROM paper_orders WHERE id = ?`).get(id) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'Paper order not found.' });
+    return;
+  }
+  db.prepare(
+    `UPDATE paper_orders SET stop_price = ?, target_price = ?, shares = ?, current_price = ? WHERE id = ?`
+  ).run(
+    parsed.data.stop_price ?? existing.stop_price,
+    parsed.data.target_price !== undefined ? parsed.data.target_price : existing.target_price,
+    parsed.data.shares ?? existing.shares,
+    parsed.data.current_price ?? existing.current_price,
+    id
+  );
+  writeAuditLog(req.user!.username, 'paper_order.update', existing.symbol, { id });
+  res.json({ ok: true });
+});
+
+app.post('/api/paper-orders/:id/close-to-journal', requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const schema = z.object({
+    exit_price: z.number().positive(),
+    notes: z.string().max(1000).default('Closed from Paper Blotter'),
+    emotions: z.string().max(60).default('Disciplined'),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Provide a valid positive exit price.' });
+    return;
+  }
+  const po = db.prepare(`SELECT * FROM paper_orders WHERE id = ?`).get(id) as any;
+  if (!po) {
+    res.status(404).json({ error: 'Paper position not found.' });
+    return;
+  }
+
+  const exitPrice = parsed.data.exit_price;
+  const realizedPnl =
+    (po.direction === 'long' ? exitPrice - po.entry_price : po.entry_price - exitPrice) * po.shares;
+  const initialRisk = Math.max(1, Math.abs(po.entry_price - po.stop_price) * po.shares);
+  const rMultiple = realizedPnl / initialRisk;
+  const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
+
+  db.prepare(`UPDATE paper_orders SET status = 'CLOSED', current_price = ? WHERE id = ?`).run(exitPrice, id);
+
+  const jRes = db
+    .prepare(
+      `INSERT INTO journal_trades (
+        symbol, direction, entry_time, exit_time, planned_entry, actual_entry,
+        planned_exit, actual_exit, planned_qty, actual_qty, stop_price, target_price,
+        strategy_name, setup_tag, notes, emotions, mistakes_json, realized_pnl, r_multiple
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      po.symbol,
+      po.direction,
+      `${po.entry_date} 09:35`,
+      nowStr,
+      po.entry_price,
+      po.entry_price,
+      po.target_price ?? exitPrice,
+      exitPrice,
+      po.shares,
+      po.shares,
+      po.stop_price,
+      po.target_price ?? null,
+      po.strategy_name,
+      'Paper Blotter Close',
+      parsed.data.notes,
+      parsed.data.emotions,
+      '[]',
+      Number(realizedPnl.toFixed(2)),
+      Number(rMultiple.toFixed(2))
+    );
+
+  writeAuditLog(req.user!.username, 'paper_order.close_to_journal', po.symbol, {
+    paperOrderId: id,
+    journalTradeId: Number(jRes.lastInsertRowid),
+    realizedPnl: Number(realizedPnl.toFixed(2)),
+  });
+
+  res.json({
+    ok: true,
+    journalTradeId: Number(jRes.lastInsertRowid),
+    realizedPnl: Number(realizedPnl.toFixed(2)),
+    rMultiple: Number(rMultiple.toFixed(2)),
+  });
+});
+
+app.delete('/api/paper-orders/:id', requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  db.prepare(`DELETE FROM paper_orders WHERE id = ?`).run(id);
+  writeAuditLog(req.user!.username, 'paper_order.delete', String(id), {});
+  res.json({ ok: true });
+});
+
+app.get('/api/analytics/correlation', requireAuth, (req, res) => {
+  const rawSymbols = String(req.query.symbols || '').trim();
+  const lookback = Math.min(252, Math.max(20, Number(req.query.lookback) || 90));
+  let symbols: string[];
+  if (rawSymbols) {
+    symbols = rawSymbols
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter((s) => /^[A-Z0-9.-]{1,10}$/.test(s))
+      .slice(0, 12);
+  } else {
+    symbols = (
+      db.prepare(`SELECT symbol FROM symbols WHERE is_deleted = 0 ORDER BY symbol ASC LIMIT 10`).all() as Array<{
+        symbol: string;
+      }>
+    ).map((r) => r.symbol);
+  }
+
+  // Build daily log-return maps keyed by date
+  const returnMaps = new Map<string, Map<string, number>>();
+  for (const sym of symbols) {
+    const bars = loadPriceBars(sym, '1d', 'forward').slice(-(lookback + 1));
+    const retMap = new Map<string, number>();
+    for (let i = 1; i < bars.length; i++) {
+      if (bars[i - 1].close > 0) {
+        retMap.set(bars[i].timestamp, (bars[i].close - bars[i - 1].close) / bars[i - 1].close);
+      }
+    }
+    returnMaps.set(sym, retMap);
+  }
+
+  const matrix: Record<string, Record<string, number>> = {};
+  const highPairs: Array<{ a: string; b: string; r: number }> = [];
+
+  for (let i = 0; i < symbols.length; i++) {
+    const a = symbols[i];
+    matrix[a] = {};
+    for (let j = 0; j < symbols.length; j++) {
+      const b = symbols[j];
+      if (i === j) {
+        matrix[a][b] = 1;
+        continue;
+      }
+      const mapA = returnMaps.get(a)!;
+      const mapB = returnMaps.get(b)!;
+      const xs: number[] = [];
+      const ys: number[] = [];
+      for (const [dt, ra] of mapA.entries()) {
+        const rb = mapB.get(dt);
+        if (rb !== undefined) {
+          xs.push(ra);
+          ys.push(rb);
+        }
+      }
+      if (xs.length < 5) {
+        matrix[a][b] = 0;
+        continue;
+      }
+      const meanX = xs.reduce((s, v) => s + v, 0) / xs.length;
+      const meanY = ys.reduce((s, v) => s + v, 0) / ys.length;
+      let cov = 0;
+      let varX = 0;
+      let varY = 0;
+      for (let k = 0; k < xs.length; k++) {
+        const dx = xs[k] - meanX;
+        const dy = ys[k] - meanY;
+        cov += dx * dy;
+        varX += dx * dx;
+        varY += dy * dy;
+      }
+      const denom = Math.sqrt(varX * varY);
+      const r = denom > 0 ? Number((cov / denom).toFixed(2)) : 0;
+      matrix[a][b] = r;
+      if (j > i && Math.abs(r) >= 0.75) {
+        highPairs.push({ a, b, r });
+      }
+    }
+  }
+
+  highPairs.sort((p1, p2) => Math.abs(p2.r) - Math.abs(p1.r));
+  res.json({ symbols, lookback, matrix, highPairs });
+});
+
+// ============================================================================
 // AI ASSISTANT (Gemini, xAI Grok, OpenRouter — Server-Side Only)
 // ============================================================================
 app.get('/api/ai/providers', requireAuth, (_req, res) => {
@@ -1935,6 +2790,81 @@ app.get('/api/moomoo/quota', requireAuth, async (_req, res) => {
 // ============================================================================
 // SETTINGS, BACKUP / RESTORE & AUDIT LOGS
 // ============================================================================
+const ALLOWED_WEBHOOK_HOSTS = new Set([
+  'discord.com',
+  'discordapp.com',
+  'hooks.slack.com',
+  'api.telegram.org',
+]);
+
+function validateWebhookUrl(raw: string): { ok: true; url: URL } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: 'Webhook URL is empty.' };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Webhook URL must be a valid HTTPS URL.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Only HTTPS webhook URLs are permitted.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  // Explicitly reject IP literals, loopback, link-local, and non-allowlisted hosts
+  if (
+    /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
+    host.includes(':') ||
+    host === 'localhost' ||
+    !ALLOWED_WEBHOOK_HOSTS.has(host)
+  ) {
+    return {
+      ok: false,
+      error: 'Webhook host must be an official Discord (discord.com), Slack (hooks.slack.com), or Telegram (api.telegram.org) endpoint.',
+    };
+  }
+  return { ok: true, url: parsed };
+}
+
+function maskWebhookUrl(raw: string): string {
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    const tail = u.pathname.length > 12 ? `${u.pathname.slice(0, 12)}...${u.pathname.slice(-4)}` : u.pathname;
+    return `${u.origin}${tail}`;
+  } catch {
+    return '';
+  }
+}
+
+async function dispatchWebhookMessage(rawUrl: string, markdownSummary: string): Promise<{ ok: boolean; status?: number; error?: string }> {
+  const check = validateWebhookUrl(rawUrl);
+  if (!check.ok) return { ok: false, error: check.error };
+  const host = check.url.hostname.toLowerCase();
+  const payload =
+    host === 'discord.com' || host === 'discordapp.com'
+      ? { content: markdownSummary.slice(0, 1950) }
+      : { text: markdownSummary.slice(0, 3500) };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const resp = await fetch(check.url.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      return { ok: false, status: resp.status, error: `Webhook provider returned HTTP ${resp.status}.` };
+    }
+    return { ok: true, status: resp.status };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Unable to reach webhook endpoint.' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 app.get('/api/settings', requireAuth, async (_req, res) => {
   const settings = db.prepare(`SELECT * FROM settings WHERE id = 1`).get() as any;
   const moomoo = await getMoomooStatus();
@@ -1948,6 +2878,11 @@ app.get('/api/settings', requireAuth, async (_req, res) => {
   res.json({
     settings: {
       ...settings,
+      webhook_url: undefined,
+      webhook_configured: Boolean(settings.webhook_url),
+      webhook_url_masked: maskWebhookUrl(settings.webhook_url || ''),
+      webhook_enabled: Boolean(settings.webhook_enabled),
+      earnings_blackout_days: Number(settings.earnings_blackout_days ?? 5),
       live_trading_enabled: false,
       single_user_mode: Boolean(settings.single_user_mode),
       approvalCriteria: JSON.parse(settings.approval_criteria_json || '{}'),
@@ -1968,6 +2903,10 @@ app.put('/api/settings', requireAuth, (req: AuthedRequest, res) => {
     data_dir: z.string().min(1).max(160),
     backup_dir: z.string().min(1).max(160),
     single_user_mode: z.boolean().default(true),
+    earnings_blackout_days: z.number().int().min(0).max(30).optional(),
+    webhook_enabled: z.boolean().optional(),
+    webhook_url: z.string().max(400).optional(),
+    clear_webhook_url: z.boolean().optional(),
     approvalCriteria: z
       .object({
         minTrades: z.number().int().min(5).max(500),
@@ -1984,7 +2923,21 @@ app.put('/api/settings', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
   const d = parsed.data;
-  const existing = db.prepare(`SELECT approval_criteria_json FROM settings WHERE id = 1`).get() as any;
+  const existing = db
+    .prepare(`SELECT approval_criteria_json, webhook_url, webhook_enabled, earnings_blackout_days FROM settings WHERE id = 1`)
+    .get() as any;
+
+  let nextWebhookUrl = existing?.webhook_url || '';
+  if (d.clear_webhook_url) {
+    nextWebhookUrl = '';
+  } else if (d.webhook_url && d.webhook_url.trim()) {
+    const check = validateWebhookUrl(d.webhook_url);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    nextWebhookUrl = check.url.toString();
+  }
 
   // Live trading remains strictly locked off in v1
   db.prepare(`
@@ -1998,6 +2951,9 @@ app.put('/api/settings', requireAuth, (req: AuthedRequest, res) => {
       backup_dir = ?,
       single_user_mode = ?,
       live_trading_enabled = 0,
+      earnings_blackout_days = ?,
+      webhook_url = ?,
+      webhook_enabled = ?,
       approval_criteria_json = ?,
       updated_at = datetime('now')
     WHERE id = 1
@@ -2010,19 +2966,115 @@ app.put('/api/settings', requireAuth, (req: AuthedRequest, res) => {
     d.data_dir,
     d.backup_dir,
     d.single_user_mode ? 1 : 0,
+    d.earnings_blackout_days ?? Number(existing?.earnings_blackout_days ?? 5),
+    nextWebhookUrl,
+    d.webhook_enabled !== undefined ? (d.webhook_enabled ? 1 : 0) : Number(existing?.webhook_enabled ?? 0),
     d.approvalCriteria ? JSON.stringify(d.approvalCriteria) : existing.approval_criteria_json
   );
 
-  writeAuditLog(req.user!.username, 'settings.update', 'settings', { timezone: d.timezone });
+  writeAuditLog(req.user!.username, 'settings.update', 'settings', {
+    timezone: d.timezone,
+    earnings_blackout_days: d.earnings_blackout_days ?? existing?.earnings_blackout_days,
+    webhook_configured: Boolean(nextWebhookUrl),
+  });
   res.json({ ok: true });
 });
 
+app.post('/api/alerts/webhook/test', requireAuth, async (req: AuthedRequest, res) => {
+  const row = db.prepare(`SELECT webhook_url FROM settings WHERE id = 1`).get() as { webhook_url?: string } | undefined;
+  const targetUrl = typeof req.body?.webhook_url === 'string' && req.body.webhook_url.trim()
+    ? req.body.webhook_url.trim()
+    : row?.webhook_url || '';
+
+  const message = `**ApexSwing Lab — Test EOD Alert**\nWorkspace connection verified (${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC). Live order execution remains locked OFF.`;
+  const result = await dispatchWebhookMessage(targetUrl, message);
+  if (!result.ok) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+  writeAuditLog(req.user!.username, 'alerts.webhook_test', 'settings', { status: result.status });
+  res.json({ ok: true, message: 'Test alert delivered successfully.' });
+});
+
+app.post('/api/alerts/webhook/send-scan', requireAuth, async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    spyRegimeLabel: z.string().max(120).optional(),
+    signals: z
+      .array(
+        z.object({
+          symbol: z.string().max(12),
+          strategyName: z.string().max(120),
+          signalType: z.enum(['ENTRY', 'WATCH', 'EXIT', 'NEUTRAL']),
+          lastClose: z.number(),
+          suggestedStop: z.number(),
+          rsRating: z.number().nullable().optional(),
+          earningsRisk: z.boolean().optional(),
+        })
+      )
+      .max(200),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid scanner alert payload.' });
+    return;
+  }
+
+  const entries = parsed.data.signals.filter((s) => s.signalType === 'ENTRY');
+  const exits = parsed.data.signals.filter((s) => s.signalType === 'EXIT');
+  const watches = parsed.data.signals.filter((s) => s.signalType === 'WATCH').slice(0, 5);
+
+  const lines: string[] = [
+    `**ApexSwing Lab — Daily EOD Briefing (${new Date().toISOString().slice(0, 10)})**`,
+    parsed.data.spyRegimeLabel ? `Market Regime (SPY): ${parsed.data.spyRegimeLabel}` : '',
+    `Summary: ${entries.length} ENTRY · ${watches.length} WATCH · ${exits.length} EXIT`,
+    '',
+  ].filter(Boolean);
+
+  if (entries.length > 0) {
+    lines.push('**Fresh Entries:**');
+    for (const e of entries.slice(0, 8)) {
+      const rsTxt = e.rsRating ? ` | RS ${e.rsRating}` : '';
+      const earnTxt = e.earningsRisk ? ' | EARNINGS BLACKOUT' : '';
+      lines.push(`- ${e.symbol} @ $${e.lastClose.toFixed(2)} (Stop $${e.suggestedStop.toFixed(2)}${rsTxt}${earnTxt}) — ${e.strategyName}`);
+    }
+  }
+  if (exits.length > 0) {
+    lines.push('', '**Exit Alerts:**');
+    for (const ex of exits.slice(0, 6)) {
+      lines.push(`- ${ex.symbol} @ $${ex.lastClose.toFixed(2)} — ${ex.strategyName}`);
+    }
+  }
+
+  const briefing = lines.join('\n');
+  const row = db.prepare(`SELECT webhook_url, webhook_enabled FROM settings WHERE id = 1`).get() as any;
+  if (!row?.webhook_url || !row?.webhook_enabled) {
+    res.json({
+      ok: true,
+      delivered: false,
+      briefing,
+      message: 'Briefing generated. Configure & enable a Discord/Slack/Telegram webhook in Settings to push automatically.',
+    });
+    return;
+  }
+
+  const dispatch = await dispatchWebhookMessage(row.webhook_url, briefing);
+  if (!dispatch.ok) {
+    res.status(400).json({ error: dispatch.error, briefing });
+    return;
+  }
+  writeAuditLog(req.user!.username, 'alerts.webhook_scan', 'scanner', { entries: entries.length, exits: exits.length });
+  res.json({ ok: true, delivered: true, briefing, message: 'EOD Scanner briefing pushed to webhook.' });
+});
+
 app.get('/api/backup/export', requireAuth, (req: AuthedRequest, res) => {
+  const settingsRaw = db.prepare(`SELECT * FROM settings WHERE id = 1`).get() as any;
+  const safeSettings = settingsRaw ? { ...settingsRaw, webhook_url: '' } : null;
   const payload = {
     exportedAt: new Date().toISOString(),
-    version: '1.0',
-    settings: db.prepare(`SELECT * FROM settings WHERE id = 1`).get(),
+    version: '1.1',
+    settings: safeSettings,
     symbols: db.prepare(`SELECT * FROM symbols WHERE is_deleted = 0`).all(),
+    earnings_calendar: db.prepare(`SELECT * FROM earnings_calendar`).all(),
     strategies: db.prepare(`SELECT * FROM strategies`).all(),
     strategy_versions: db.prepare(`SELECT * FROM strategy_versions`).all(),
     journal_trades: db.prepare(`SELECT * FROM journal_trades WHERE is_deleted = 0`).all(),
@@ -2040,48 +3092,192 @@ app.post('/api/backup/restore', requireAuth, (req: AuthedRequest, res) => {
     res.status(400).json({ error: 'Invalid backup JSON payload.' });
     return;
   }
+
+  let restoredStrategies = 0;
+  let restoredSymbols = 0;
+  let restoredEarnings = 0;
+  let restoredPaperOrders = 0;
   let restoredJournals = 0;
-  if (Array.isArray(body.journal_trades)) {
-    const ins = db.prepare(`
-      INSERT OR IGNORE INTO journal_trades (
-        symbol, direction, entry_time, exit_time, planned_entry, actual_entry,
-        planned_exit, actual_exit, planned_qty, actual_qty, stop_price, target_price,
-        strategy_name, setup_tag, notes, emotions, mistakes_json, realized_pnl, r_multiple
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const t of body.journal_trades) {
-      if (!t.symbol || !t.entry_time) continue;
-      ins.run(
-        t.symbol,
-        t.direction || 'long',
-        t.entry_time,
-        t.exit_time ?? null,
-        Number(t.planned_entry) || 1,
-        Number(t.actual_entry) || 1,
-        t.planned_exit ?? null,
-        t.actual_exit ?? null,
-        Number(t.planned_qty) || 1,
-        Number(t.actual_qty) || 1,
-        Number(t.stop_price) || 1,
-        t.target_price ?? null,
-        t.strategy_name || '',
-        t.setup_tag || '',
-        t.notes || '',
-        t.emotions || 'Calm',
-        typeof t.mistakes_json === 'string' ? t.mistakes_json : '[]',
-        Number(t.realized_pnl) || 0,
-        Number(t.r_multiple) || 0
+
+  const tx = db.transaction(() => {
+    if (Array.isArray(body.symbols)) {
+      const insSym = db.prepare(
+        `INSERT OR IGNORE INTO symbols (symbol, name, asset_class, exchange, leverage_factor, default_timeframe)
+         VALUES (?, ?, ?, ?, ?, ?)`
       );
-      restoredJournals++;
+      for (const s of body.symbols) {
+        if (!s?.symbol || !/^[A-Z0-9.-]{1,10}$/.test(String(s.symbol).toUpperCase())) continue;
+        const r = insSym.run(
+          String(s.symbol).toUpperCase(),
+          String(s.name || s.symbol),
+          String(s.asset_class || 'Equity'),
+          String(s.exchange || 'US'),
+          Number(s.leverage_factor) || 1,
+          String(s.default_timeframe || '1d')
+        );
+        if (r.changes > 0) restoredSymbols++;
+      }
     }
-  }
-  writeAuditLog(req.user!.username, 'backup.restore', 'database', { restoredJournals });
-  res.json({ ok: true, restoredJournals });
+
+    if (Array.isArray(body.earnings_calendar)) {
+      const insEarn = db.prepare(
+        `INSERT OR REPLACE INTO earnings_calendar (symbol, earnings_date, timing, notes, updated_at)
+         VALUES (?, ?, ?, ?, datetime('now'))`
+      );
+      for (const e of body.earnings_calendar) {
+        if (!e?.symbol || !/^\d{4}-\d{2}-\d{2}$/.test(String(e.earnings_date || ''))) continue;
+        insEarn.run(
+          String(e.symbol).toUpperCase(),
+          String(e.earnings_date),
+          ['BMO', 'AMC', 'TBD'].includes(e.timing) ? e.timing : 'AMC',
+          String(e.notes || '').slice(0, 240)
+        );
+        restoredEarnings++;
+      }
+    }
+
+    if (Array.isArray(body.strategies) && Array.isArray(body.strategy_versions)) {
+      const versionsByStrat = new Map<number, any[]>();
+      for (const v of body.strategy_versions) {
+        const list = versionsByStrat.get(Number(v.strategy_id)) ?? [];
+        list.push(v);
+        versionsByStrat.set(Number(v.strategy_id), list);
+      }
+
+      for (const st of body.strategies) {
+        if (!st?.strategy_key || !st?.name) continue;
+        const exists = db.prepare(`SELECT id FROM strategies WHERE strategy_key = ?`).get(String(st.strategy_key));
+        if (exists) continue;
+        const vers = (versionsByStrat.get(Number(st.id)) ?? []).sort(
+          (a, b) => Number(a.version_number) - Number(b.version_number)
+        );
+        if (vers.length === 0) continue;
+        const latestParsed = parseAndValidateStrategy(String(vers[vers.length - 1].spec_yaml || ''));
+        if (!latestParsed.valid || !latestParsed.spec) continue;
+
+        const insSt = db
+          .prepare(
+            `INSERT INTO strategies (strategy_key, name, thesis, status, universe_json, timeframe, current_version)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            String(st.strategy_key),
+            String(st.name),
+            String(st.thesis || ''),
+            String(st.status || 'Draft'),
+            JSON.stringify(latestParsed.spec.universe),
+            latestParsed.spec.timeframe,
+            vers.length
+          );
+        const newStratId = Number(insSt.lastInsertRowid);
+        const insVer = db.prepare(
+          `INSERT INTO strategy_versions (strategy_id, version_number, spec_yaml, spec_json, change_notes)
+           VALUES (?, ?, ?, ?, ?)`
+        );
+        vers.forEach((v, idx) => {
+          const vp = parseAndValidateStrategy(String(v.spec_yaml || ''));
+          if (vp.valid && vp.spec) {
+            insVer.run(newStratId, idx + 1, String(v.spec_yaml), JSON.stringify(vp.spec), String(v.change_notes || 'Restored from backup'));
+          }
+        });
+        restoredStrategies++;
+      }
+    }
+
+    if (Array.isArray(body.paper_orders)) {
+      const insPo = db.prepare(
+        `INSERT INTO paper_orders (symbol, direction, strategy_name, entry_date, entry_price, current_price, shares, stop_price, target_price, leverage_factor, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const po of body.paper_orders) {
+        if (!po?.symbol || !po?.entry_date) continue;
+        const dup = db
+          .prepare(`SELECT id FROM paper_orders WHERE symbol = ? AND entry_date = ? AND entry_price = ?`)
+          .get(String(po.symbol), String(po.entry_date), Number(po.entry_price));
+        if (dup) continue;
+        insPo.run(
+          String(po.symbol).toUpperCase(),
+          po.direction === 'short' ? 'short' : 'long',
+          String(po.strategy_name || 'Restored Setup'),
+          String(po.entry_date),
+          Number(po.entry_price) || 1,
+          Number(po.current_price) || Number(po.entry_price) || 1,
+          Math.max(1, Math.round(Number(po.shares) || 1)),
+          Number(po.stop_price) || 1,
+          po.target_price !== null && po.target_price !== undefined ? Number(po.target_price) : null,
+          Number(po.leverage_factor) || 1,
+          po.status === 'CLOSED' ? 'CLOSED' : 'OPEN'
+        );
+        restoredPaperOrders++;
+      }
+    }
+
+    if (Array.isArray(body.journal_trades)) {
+      const ins = db.prepare(`
+        INSERT INTO journal_trades (
+          symbol, direction, entry_time, exit_time, planned_entry, actual_entry,
+          planned_exit, actual_exit, planned_qty, actual_qty, stop_price, target_price,
+          strategy_name, setup_tag, notes, emotions, mistakes_json, realized_pnl, r_multiple
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const t of body.journal_trades) {
+        if (!t?.symbol || !t?.entry_time) continue;
+        const dup = db
+          .prepare(`SELECT id FROM journal_trades WHERE symbol = ? AND entry_time = ? AND actual_entry = ? AND is_deleted = 0`)
+          .get(String(t.symbol), String(t.entry_time), Number(t.actual_entry) || 1);
+        if (dup) continue;
+        ins.run(
+          String(t.symbol).toUpperCase(),
+          t.direction === 'short' ? 'short' : 'long',
+          String(t.entry_time),
+          t.exit_time ?? null,
+          Number(t.planned_entry) || 1,
+          Number(t.actual_entry) || 1,
+          t.planned_exit ?? null,
+          t.actual_exit ?? null,
+          Number(t.planned_qty) || 1,
+          Number(t.actual_qty) || 1,
+          Number(t.stop_price) || 1,
+          t.target_price ?? null,
+          String(t.strategy_name || ''),
+          String(t.setup_tag || ''),
+          String(t.notes || ''),
+          String(t.emotions || 'Calm'),
+          typeof t.mistakes_json === 'string' ? t.mistakes_json : '[]',
+          Number(t.realized_pnl) || 0,
+          Number(t.r_multiple) || 0
+        );
+        restoredJournals++;
+      }
+    }
+  });
+  tx();
+
+  writeAuditLog(req.user!.username, 'backup.restore', 'database', {
+    restoredStrategies,
+    restoredSymbols,
+    restoredEarnings,
+    restoredPaperOrders,
+    restoredJournals,
+  });
+  res.json({
+    ok: true,
+    restoredStrategies,
+    restoredSymbols,
+    restoredEarnings,
+    restoredPaperOrders,
+    restoredJournals,
+  });
 });
 
 app.get('/api/audit-logs', requireAuth, (_req, res) => {
   const logs = db.prepare(`SELECT * FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT 40`).all();
   res.json({ logs });
+});
+
+// Return clean JSON 404 for unknown API routes instead of falling through to SPA HTML
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
 });
 
 // ============================================================================
@@ -2160,7 +3356,33 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, HOST, () => {
+  // Global error handler — returns clean JSON for API errors without leaking stack traces
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const maybeErr = err as { type?: string; status?: number; statusCode?: number; message?: string } | null;
+    const isJsonSyntaxError =
+      err instanceof SyntaxError && (maybeErr?.status === 400 || maybeErr?.statusCode === 400 || maybeErr?.type === 'entity.parse.failed');
+    const isPayloadTooLarge = maybeErr?.type === 'entity.too.large' || maybeErr?.status === 413;
+
+    if (res.headersSent) return;
+
+    if (isJsonSyntaxError) {
+      res.status(400).json({ error: 'Malformed JSON request body.' });
+      return;
+    }
+    if (isPayloadTooLarge) {
+      res.status(413).json({ error: 'Request payload exceeds the 5 MB limit.' });
+      return;
+    }
+
+    console.error(`[Server Error] ${req.method} ${req.originalUrl}:`, maybeErr?.message || err);
+    if (req.originalUrl.startsWith('/api')) {
+      res.status(500).json({ error: 'An unexpected server error occurred. Please retry.' });
+      return;
+    }
+    res.status(500).type('text/plain').send('Internal Server Error');
+  });
+
+  const httpServer = app.listen(PORT, HOST, () => {
     console.log(`ApexSwing Lab running at http://localhost:${PORT}`);
     // Populate initial market data & strategies asynchronously right after binding
     setImmediate(() => {
@@ -2171,6 +3393,33 @@ async function startServer() {
       }
     });
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}; shutting down ApexSwing Lab cleanly...`);
+    const forceTimer = setTimeout(() => {
+      try {
+        db.close();
+      } catch {
+        // ignore close errors during forced exit
+      }
+      process.exit(0);
+    }, 5000);
+    forceTimer.unref();
+
+    httpServer.close(() => {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      process.exit(0);
+    });
+  };
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 
   if (viteInitPromise) {
     viteInitPromise.catch((err) => {

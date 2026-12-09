@@ -1,4 +1,4 @@
-import type { AdjustmentType, DataQualityReport, IndicatorSeries, OHLCVBar, Timeframe } from './types';
+import type { AdjustmentType, DataQualityReport, IndicatorSeries, OHLCVBar, Timeframe } from './types.ts';
 
 export function computeSMA(values: number[], period: number): (number | null)[] {
   const result: (number | null)[] = new Array(values.length).fill(null);
@@ -238,6 +238,73 @@ export function computeRollingVWAP(bars: OHLCVBar[], window = 20): (number | nul
   return out;
 }
 
+export function computeADX(bars: OHLCVBar[], period = 14): (number | null)[] {
+  const result: (number | null)[] = new Array(bars.length).fill(null);
+  if (bars.length < period * 2 + 1) return result;
+
+  const trs: number[] = [0];
+  const plusDMs: number[] = [0];
+  const minusDMs: number[] = [0];
+
+  for (let i = 1; i < bars.length; i++) {
+    const highDiff = bars[i].high - bars[i - 1].high;
+    const lowDiff = bars[i - 1].low - bars[i].low;
+    const plusDM = highDiff > lowDiff && highDiff > 0 ? highDiff : 0;
+    const minusDM = lowDiff > highDiff && lowDiff > 0 ? lowDiff : 0;
+    const prevClose = bars[i - 1].close;
+    const tr = Math.max(
+      bars[i].high - bars[i].low,
+      Math.abs(bars[i].high - prevClose),
+      Math.abs(bars[i].low - prevClose)
+    );
+    trs.push(tr);
+    plusDMs.push(plusDM);
+    minusDMs.push(minusDM);
+  }
+
+  let smoothTR = 0;
+  let smoothPlusDM = 0;
+  let smoothMinusDM = 0;
+  for (let i = 1; i <= period; i++) {
+    smoothTR += trs[i];
+    smoothPlusDM += plusDMs[i];
+    smoothMinusDM += minusDMs[i];
+  }
+
+  const dxs: (number | null)[] = new Array(bars.length).fill(null);
+  const calcDx = (sTR: number, sPlus: number, sMinus: number): number => {
+    if (sTR <= 1e-9) return 0;
+    const plusDI = (100 * sPlus) / sTR;
+    const minusDI = (100 * sMinus) / sTR;
+    const sumDI = plusDI + minusDI;
+    if (sumDI <= 1e-9) return 0;
+    return (100 * Math.abs(plusDI - minusDI)) / sumDI;
+  };
+
+  dxs[period] = calcDx(smoothTR, smoothPlusDM, smoothMinusDM);
+  for (let i = period + 1; i < bars.length; i++) {
+    smoothTR = smoothTR - smoothTR / period + trs[i];
+    smoothPlusDM = smoothPlusDM - smoothPlusDM / period + plusDMs[i];
+    smoothMinusDM = smoothMinusDM - smoothMinusDM / period + minusDMs[i];
+    dxs[i] = calcDx(smoothTR, smoothPlusDM, smoothMinusDM);
+  }
+
+  const firstAdxIdx = period * 2 - 1;
+  let adxSum = 0;
+  for (let i = period; i <= firstAdxIdx; i++) {
+    adxSum += dxs[i] ?? 0;
+  }
+  let adx = adxSum / period;
+  result[firstAdxIdx] = Number(Math.max(0, Math.min(100, adx)).toFixed(2));
+
+  for (let i = firstAdxIdx + 1; i < bars.length; i++) {
+    adx = (adx * (period - 1) + (dxs[i] ?? 0)) / period;
+    result[i] = Number(Math.max(0, Math.min(100, adx)).toFixed(2));
+  }
+
+  return result;
+}
+
 export function computeAllIndicators(bars: OHLCVBar[]): IndicatorSeries {
   const closes = bars.map((b) => b.close);
   const volumes = bars.map((b) => b.volume);
@@ -252,6 +319,8 @@ export function computeAllIndicators(bars: OHLCVBar[]): IndicatorSeries {
     sma50: computeSMA(closes, 50),
     sma200: computeSMA(closes, 200),
     rsi14: computeRSI(closes, 14),
+    rsi2: computeRSI(closes, 2),
+    adx14: computeADX(bars, 14),
     stochK: stoch.k,
     stochD: stoch.d,
     macdLine: macd.line,
@@ -265,6 +334,75 @@ export function computeAllIndicators(bars: OHLCVBar[]): IndicatorSeries {
     donchianHigh20: donchian.high,
     donchianLow20: donchian.low,
     volSma20: computeSMA(volumes, 20),
+  };
+}
+
+/**
+ * Computes a rolling 1–99 IBD-style Relative Strength (RS) rating versus a benchmark (SPY).
+ * Weighted excess return across 3M (40%), 6M (20%), 9M (20%), and 12M (20%) lookbacks
+ * mapped cleanly onto a 1..99 scale where 50 = benchmark parity, 80+ = strong leader.
+ */
+export function computeRelativeStrengthSeries(
+  bars: OHLCVBar[],
+  benchmarkBars: OHLCVBar[]
+): (number | null)[] {
+  const out: (number | null)[] = new Array(bars.length).fill(null);
+  if (bars.length < 64 || benchmarkBars.length < 64) return out;
+
+  const benchByDate = new Map<string, number>();
+  benchmarkBars.forEach((b, idx) => benchByDate.set(b.timestamp.slice(0, 10), idx));
+
+  const weightedRet = (arr: OHLCVBar[], idx: number): number | null => {
+    if (idx < 63) return null;
+    const c = arr[idx].close;
+    const r63 = arr[idx - 63]?.close > 0 ? (c - arr[idx - 63].close) / arr[idx - 63].close : 0;
+    const r126 = idx >= 126 && arr[idx - 126]?.close > 0 ? (c - arr[idx - 126].close) / arr[idx - 126].close : r63;
+    const r189 = idx >= 189 && arr[idx - 189]?.close > 0 ? (c - arr[idx - 189].close) / arr[idx - 189].close : r126;
+    const r252 = idx >= 252 && arr[idx - 252]?.close > 0 ? (c - arr[idx - 252].close) / arr[idx - 252].close : r189;
+    return 0.4 * r63 + 0.2 * r126 + 0.2 * r189 + 0.2 * r252;
+  };
+
+  for (let i = 63; i < bars.length; i++) {
+    const d = bars[i].timestamp.slice(0, 10);
+    const bIdx = benchByDate.get(d);
+    if (bIdx === undefined || bIdx < 63) continue;
+    const symScore = weightedRet(bars, i);
+    const benchScore = weightedRet(benchmarkBars, bIdx);
+    if (symScore === null || benchScore === null) continue;
+    const excess = symScore - benchScore;
+    // Logistic scaling: excess = 0 -> 50, +0.25 -> ~82, +0.50 -> ~94, -0.25 -> ~18
+    const scaled = 100 / (1 + Math.exp(-6.0 * excess));
+    out[i] = Math.max(1, Math.min(99, Math.round(scaled)));
+  }
+
+  return out;
+}
+
+export function computeLatestRsRating(
+  bars: OHLCVBar[],
+  benchmarkBars: OHLCVBar[]
+): { rsRating: number | null; rel63dPct: number | null } {
+  if (bars.length < 64 || benchmarkBars.length < 64) {
+    return { rsRating: null, rel63dPct: null };
+  }
+  const series = computeRelativeStrengthSeries(bars, benchmarkBars);
+  let latest: number | null = null;
+  for (let i = series.length - 1; i >= 0; i--) {
+    if (series[i] !== null) {
+      latest = series[i];
+      break;
+    }
+  }
+  const i = bars.length - 1;
+  const b = benchmarkBars.length - 1;
+  const sym63 = bars[i - 63]?.close > 0 ? ((bars[i].close - bars[i - 63].close) / bars[i - 63].close) * 100 : 0;
+  const bench63 =
+    benchmarkBars[b - 63]?.close > 0
+      ? ((benchmarkBars[b].close - benchmarkBars[b - 63].close) / benchmarkBars[b - 63].close) * 100
+      : 0;
+  return {
+    rsRating: latest,
+    rel63dPct: Number((sym63 - bench63).toFixed(1)),
   };
 }
 

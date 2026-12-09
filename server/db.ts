@@ -2,11 +2,11 @@ import Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { runBacktest } from '../src/quant/backtester';
-import { validateOHLCVBars } from '../src/quant/indicators';
-import { generateHistoricalBars } from '../src/quant/marketDataGenerator';
-import { EXAMPLE_STRATEGY_YAMLS, parseAndValidateStrategy } from '../src/quant/strategySchema';
-import type { AdjustmentType, OHLCVBar, Timeframe } from '../src/quant/types';
+import { runBacktest } from '../src/quant/backtester.ts';
+import { validateOHLCVBars } from '../src/quant/indicators.ts';
+import { generateHistoricalBars } from '../src/quant/marketDataGenerator.ts';
+import { EXAMPLE_STRATEGY_YAMLS, parseAndValidateStrategy } from '../src/quant/strategySchema.ts';
+import type { AdjustmentType, OHLCVBar, Timeframe } from '../src/quant/types.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), process.env.DATA_DIR || 'data');
 if (!fs.existsSync(DATA_DIR)) {
@@ -353,7 +353,28 @@ export function initializeSchema(): void {
       quota_limit INTEGER NOT NULL DEFAULT 1000,
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS earnings_calendar (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL UNIQUE,
+      earnings_date TEXT NOT NULL,
+      timing TEXT NOT NULL DEFAULT 'AMC',
+      notes TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
   `);
+
+  // Safe idempotent column migrations for existing local SQLite databases
+  const settingsCols = (db.prepare(`PRAGMA table_info(settings)`).all() as Array<{ name: string }>).map((c) => c.name);
+  if (!settingsCols.includes('webhook_url')) {
+    db.exec(`ALTER TABLE settings ADD COLUMN webhook_url TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!settingsCols.includes('webhook_enabled')) {
+    db.exec(`ALTER TABLE settings ADD COLUMN webhook_enabled INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!settingsCols.includes('earnings_blackout_days')) {
+    db.exec(`ALTER TABLE settings ADD COLUMN earnings_blackout_days INTEGER NOT NULL DEFAULT 5`);
+  }
 }
 
 let seeded = false;
@@ -504,11 +525,144 @@ function seedInitialData(): void {
     ).run('TSLA', '2022-08-25', 'split', 3, '3-for-1 forward stock split');
   }
 
+  const FAMOUS_SYMBOL_METADATA: Record<string, { name: string; assetClass: string; leverage: number }> = {
+    NVDA: { name: 'NVIDIA Corporation', assetClass: 'Equity', leverage: 1 },
+    AAPL: { name: 'Apple Inc.', assetClass: 'Equity', leverage: 1 },
+    MSFT: { name: 'Microsoft Corporation', assetClass: 'Equity', leverage: 1 },
+    IWM: { name: 'iShares Russell 2000 ETF', assetClass: 'ETF', leverage: 1 },
+    SPY: { name: 'SPDR S&P 500 ETF Trust', assetClass: 'ETF', leverage: 1 },
+    QQQ: { name: 'Invesco QQQ Trust', assetClass: 'ETF', leverage: 1 },
+    TSLA: { name: 'Tesla Inc.', assetClass: 'Equity', leverage: 1 },
+    SOXL: { name: 'Direxion Daily Semiconductor Bull 3X', assetClass: 'Leveraged ETF', leverage: 3 },
+  };
+
+  const ensureSymbolReady = (sym: string) => {
+    const existingSym = db.prepare(`SELECT id FROM symbols WHERE symbol = ?`).get(sym);
+    if (!existingSym) {
+      const meta = FAMOUS_SYMBOL_METADATA[sym] ?? { name: `${sym} Equity`, assetClass: 'Equity', leverage: 1 };
+      db.prepare(
+        `INSERT INTO symbols (symbol, name, asset_class, leverage_factor) VALUES (?, ?, ?, ?)`
+      ).run(sym, meta.name, meta.assetClass, meta.leverage);
+    }
+    const existingBars = loadPriceBars(sym, '1d', 'forward');
+    if (existingBars.length < 30) {
+      const bars = generateHistoricalBars(sym, '1d', '2019-01-02', '2026-12-01', 'forward');
+      storePriceBars(sym, '1d', 'forward', bars, 'Moomoo Cache (Seed)');
+    }
+  };
+
+  const seedBaselineBacktest = (
+    strategyId: number,
+    versionId: number,
+    specYaml: string,
+    spec: NonNullable<ReturnType<typeof parseAndValidateStrategy>['spec']>
+  ) => {
+    const barsMap: Record<string, OHLCVBar[]> = {};
+    for (const sym of spec.universe) {
+      ensureSymbolReady(sym);
+      barsMap[sym] = loadPriceBars(sym, '1d', 'forward');
+    }
+    const spyBars = loadPriceBars('SPY', '1d', 'forward');
+    const bt = runBacktest(
+      {
+        strategySpec: spec,
+        symbols: spec.universe,
+        startDate: '2021-01-04',
+        endDate: '2026-11-30',
+        initialCapital: 25000,
+        commissionPerShare: spec.costs.commission_per_share,
+        slippageBps: spec.costs.slippage_bps,
+        sameBarResolution: 'stop_first',
+        seed: 42,
+        benchmarkBars: spyBars,
+      },
+      barsMap
+    );
+    const btRun = db
+      .prepare(
+        `INSERT INTO backtest_runs (
+           strategy_id, strategy_version_id, symbols_json, start_date, end_date,
+           initial_capital, commission_per_share, slippage_bps, same_bar_resolution,
+           seed, reproducibility_hash, spec_yaml_snapshot, metrics_json, result_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        strategyId,
+        versionId,
+        JSON.stringify(spec.universe),
+        '2021-01-04',
+        '2026-11-30',
+        25000,
+        spec.costs.commission_per_share,
+        spec.costs.slippage_bps,
+        'stop_first',
+        42,
+        bt.reproducibilityHash,
+        specYaml,
+        JSON.stringify(bt.metrics),
+        JSON.stringify(bt)
+      );
+
+    const btId = Number(btRun.lastInsertRowid);
+    const insTrade = db.prepare(`
+      INSERT INTO backtest_trades (
+        backtest_run_id, symbol, direction, signal_date, entry_date, exit_date,
+        entry_price, exit_price, shares, stop_price, gross_pnl, commission,
+        slippage_cost, net_pnl, return_pct, r_multiple, holding_bars,
+        exit_reason, volatility_regime, market_regime
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const tx = db.transaction(() => {
+      for (const t of bt.trades) {
+        insTrade.run(
+          btId,
+          t.symbol,
+          t.direction,
+          t.signalDate,
+          t.entryDate,
+          t.exitDate,
+          t.entryPrice,
+          t.exitPrice,
+          t.shares,
+          t.stopPrice,
+          t.grossPnl,
+          t.commission,
+          t.slippageCost,
+          t.netPnl,
+          t.returnPct,
+          t.rMultiple,
+          t.holdingBars,
+          t.exitReason,
+          t.volatilityRegime,
+          t.marketRegime
+        );
+      }
+    });
+    tx();
+  };
+
+  const FAMOUS_STRATEGY_IDS = new Set([
+    'qullamaggie_breakout_v1',
+    'minervini_vcp_v1',
+    'connors_rsi2_v1',
+    'turtle_system1_v1',
+    'raschke_holy_grail_v1',
+    'weinstein_stage2_v1',
+    'oneil_canslim_rs_leader_v1',
+    'ttm_volatility_squeeze_v1',
+    'institutional_21ema_pullback_v1',
+    'bb_panic_snapback_v1',
+    'bear_regime_short_breakdown_v1',
+  ]);
+
   const stratCount = (db.prepare(`SELECT COUNT(*) as c FROM strategies`).get() as { c: number }).c;
   if (stratCount === 0) {
     for (const ex of EXAMPLE_STRATEGY_YAMLS) {
       const parsed = parseAndValidateStrategy(ex.yaml);
       if (!parsed.valid || !parsed.spec) continue;
+      for (const sym of parsed.spec.universe) {
+        ensureSymbolReady(sym);
+      }
       const res = db
         .prepare(
           `INSERT INTO strategies (strategy_key, name, thesis, status, universe_json, timeframe, current_version)
@@ -530,90 +684,49 @@ function seedInitialData(): void {
         )
         .run(strategyId, ex.yaml, JSON.stringify(parsed.spec), 'Initial seed specification');
 
-      // Seed one deterministic baseline backtest for the primary SOXL strategy
-      if (ex.id === 'soxl_stoch_macd_v1') {
-        const versionId = Number(verRes.lastInsertRowid);
-        const barsMap: Record<string, OHLCVBar[]> = {};
-        for (const sym of parsed.spec.universe) {
-          barsMap[sym] = loadPriceBars(sym, '1d', 'forward');
-        }
-        const bt = runBacktest(
-          {
-            strategySpec: parsed.spec,
-            symbols: parsed.spec.universe,
-            startDate: '2021-01-04',
-            endDate: '2026-11-30',
-            initialCapital: 25000,
-            commissionPerShare: parsed.spec.costs.commission_per_share,
-            slippageBps: parsed.spec.costs.slippage_bps,
-            sameBarResolution: 'stop_first',
-            seed: 42,
-          },
-          barsMap
-        );
-        const btRun = db
-          .prepare(
-            `INSERT INTO backtest_runs (
-               strategy_id, strategy_version_id, symbols_json, start_date, end_date,
-               initial_capital, commission_per_share, slippage_bps, same_bar_resolution,
-               seed, reproducibility_hash, spec_yaml_snapshot, metrics_json, result_json
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .run(
-            strategyId,
-            versionId,
-            JSON.stringify(parsed.spec.universe),
-            '2021-01-04',
-            '2026-11-30',
-            25000,
-            parsed.spec.costs.commission_per_share,
-            parsed.spec.costs.slippage_bps,
-            'stop_first',
-            42,
-            bt.reproducibilityHash,
-            ex.yaml,
-            JSON.stringify(bt.metrics),
-            JSON.stringify(bt)
-          );
-
-        const btId = Number(btRun.lastInsertRowid);
-        const insTrade = db.prepare(`
-          INSERT INTO backtest_trades (
-            backtest_run_id, symbol, direction, signal_date, entry_date, exit_date,
-            entry_price, exit_price, shares, stop_price, gross_pnl, commission,
-            slippage_cost, net_pnl, return_pct, r_multiple, holding_bars,
-            exit_reason, volatility_regime, market_regime
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        const tx = db.transaction(() => {
-          for (const t of bt.trades) {
-            insTrade.run(
-              btId,
-              t.symbol,
-              t.direction,
-              t.signalDate,
-              t.entryDate,
-              t.exitDate,
-              t.entryPrice,
-              t.exitPrice,
-              t.shares,
-              t.stopPrice,
-              t.grossPnl,
-              t.commission,
-              t.slippageCost,
-              t.netPnl,
-              t.returnPct,
-              t.rMultiple,
-              t.holdingBars,
-              t.exitReason,
-              t.volatilityRegime,
-              t.marketRegime
-            );
-          }
-        });
-        tx();
+      if (ex.id === 'soxl_stoch_macd_v1' || FAMOUS_STRATEGY_IDS.has(ex.id)) {
+        seedBaselineBacktest(strategyId, Number(verRes.lastInsertRowid), ex.yaml, parsed.spec);
       }
     }
+  }
+
+  // Idempotently add newly introduced famous swing strategies to existing workspaces
+  for (const famousId of FAMOUS_STRATEGY_IDS) {
+    const ex = EXAMPLE_STRATEGY_YAMLS.find((e) => e.id === famousId);
+    if (!ex) continue;
+    const existing = db
+      .prepare(`SELECT id FROM strategies WHERE strategy_key = ?`)
+      .get(famousId) as { id: number } | undefined;
+    if (existing) continue;
+
+    const parsed = parseAndValidateStrategy(ex.yaml);
+    if (!parsed.valid || !parsed.spec) continue;
+    for (const sym of parsed.spec.universe) {
+      ensureSymbolReady(sym);
+    }
+
+    const res = db
+      .prepare(
+        `INSERT INTO strategies (strategy_key, name, thesis, status, universe_json, timeframe, current_version)
+         VALUES (?, ?, ?, ?, ?, ?, 1)`
+      )
+      .run(
+        ex.id,
+        ex.name,
+        ex.thesis,
+        ex.status,
+        JSON.stringify(parsed.spec.universe),
+        parsed.spec.timeframe
+      );
+    const strategyId = Number(res.lastInsertRowid);
+    const verRes = db
+      .prepare(
+        `INSERT INTO strategy_versions (strategy_id, version_number, spec_yaml, spec_json, change_notes)
+         VALUES (?, 1, ?, ?, ?)`
+      )
+      .run(strategyId, ex.yaml, JSON.stringify(parsed.spec), `Added famous swing strategy: ${ex.name}`);
+
+    seedBaselineBacktest(strategyId, Number(verRes.lastInsertRowid), ex.yaml, parsed.spec);
   }
 
   const paperCount = (db.prepare(`SELECT COUNT(*) as c FROM paper_orders`).get() as { c: number }).c;
@@ -788,6 +901,32 @@ function seedInitialData(): void {
         j.realized_pnl,
         j.r_multiple
       );
+    }
+  }
+
+  // Idempotently seed upcoming earnings dates for tracked equities (Earnings Gap Guard)
+  const earnCount = (db.prepare(`SELECT COUNT(*) as c FROM earnings_calendar`).get() as { c: number }).c;
+  if (earnCount === 0) {
+    const addDays = (offset: number): string => {
+      const d = new Date();
+      d.setUTCDate(d.getUTCDate() + offset);
+      return d.toISOString().slice(0, 10);
+    };
+    const defaultEarnings = [
+      { symbol: 'NVDA', earnings_date: addDays(3), timing: 'AMC', notes: 'Quarterly earnings release — high overnight gap risk' },
+      { symbol: 'TSLA', earnings_date: addDays(4), timing: 'AMC', notes: 'Quarterly earnings & delivery margin update' },
+      { symbol: 'MSFT', earnings_date: addDays(12), timing: 'AMC', notes: 'Cloud & AI revenue guidance' },
+      { symbol: 'AAPL', earnings_date: addDays(19), timing: 'AMC', notes: 'Quarterly hardware & services release' },
+      { symbol: 'AMD', earnings_date: addDays(15), timing: 'AMC', notes: 'Data center & GPU outlook' },
+      { symbol: 'META', earnings_date: addDays(22), timing: 'AMC', notes: 'Quarterly earnings release' },
+      { symbol: 'AMZN', earnings_date: addDays(26), timing: 'AMC', notes: 'AWS & retail earnings' },
+      { symbol: 'GOOGL', earnings_date: addDays(21), timing: 'AMC', notes: 'Search & Cloud earnings' },
+    ];
+    const insEarn = db.prepare(
+      `INSERT OR IGNORE INTO earnings_calendar (symbol, earnings_date, timing, notes) VALUES (?, ?, ?, ?)`
+    );
+    for (const e of defaultEarnings) {
+      insEarn.run(e.symbol, e.earnings_date, e.timing, e.notes);
     }
   }
 }

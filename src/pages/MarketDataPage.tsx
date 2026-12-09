@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ResponsiveContainer,
@@ -21,7 +21,7 @@ import {
   AlertTriangle,
   CheckCircle2,
 } from 'lucide-react';
-import { apiFetch, downloadTextFile, fmtCurrency } from '../lib/api';
+import { apiFetch, classifyDataSource, downloadTextFile, fmtCurrency } from '../lib/api';
 import { SingleSymbolPicker } from '../components/SymbolSelector';
 import { POPULAR_SYMBOL_CATALOG } from '../lib/symbolCatalog';
 import type { AdjustmentType, DataQualityReport, Timeframe } from '../quant/types';
@@ -39,6 +39,11 @@ interface SymbolRow {
   warnings: string[];
   last_updated: string | null;
   provider: string | null;
+  rs_rating?: number | null;
+  rel_63d_pct?: number | null;
+  earnings_date?: string | null;
+  earnings_timing?: string | null;
+  days_to_earnings?: number | null;
 }
 
 interface CandleRow {
@@ -101,12 +106,18 @@ const ADJUSTMENTS: Array<{ id: AdjustmentType; label: string }> = [
   { id: 'unadjusted', label: 'Unadjusted Raw' },
 ];
 
-export function MarketDataPage() {
+export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
   const qc = useQueryClient();
-  const [selectedSymbol, setSelectedSymbol] = useState('SOXL');
+  const [selectedSymbol, setSelectedSymbol] = useState(initialSymbol || 'SOXL');
   const [timeframe, setTimeframe] = useState<Timeframe>('1d');
   const [adjustment, setAdjustment] = useState<AdjustmentType>('forward');
   const [barLimit, setBarLimit] = useState(140);
+
+  useEffect(() => {
+    if (initialSymbol) {
+      setSelectedSymbol(initialSymbol.toUpperCase());
+    }
+  }, [initialSymbol]);
 
   // Overlays
   const [showEma9, setShowEma9] = useState(true);
@@ -127,6 +138,8 @@ export function MarketDataPage() {
     'timestamp,open,high,low,close,volume\n2026-11-24,38.10,39.40,37.80,39.15,45200000\n2026-11-25,39.20,40.10,38.75,39.90,48100000'
   );
   const [statusMessage, setStatusMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [earnDate, setEarnDate] = useState('');
+  const [earnTiming, setEarnTiming] = useState<'BMO' | 'AMC' | 'TBD'>('AMC');
 
   const symbolsQuery = useQuery({
     queryKey: ['symbols'],
@@ -138,6 +151,7 @@ export function MarketDataPage() {
     queryFn: () =>
       apiFetch<{
         symbol: string;
+        dataset?: { provider?: string | null } | null;
         quality: DataQualityReport;
         corporateActions: Array<{ id: number; action_date: string; action_type: string; ratio: number; notes: string }>;
         candles: CandleRow[];
@@ -179,7 +193,12 @@ export function MarketDataPage() {
 
   const syncMutation = useMutation({
     mutationFn: (provider: 'moomoo' | 'yahoo') =>
-      apiFetch<{ quality: DataQualityReport }>('/api/data/download', {
+      apiFetch<{
+        quality: DataQualityReport;
+        providerLabel?: string;
+        liveSource?: boolean;
+        fallbackNote?: string | null;
+      }>('/api/data/download', {
         method: 'POST',
         body: JSON.stringify({
           symbol: selectedSymbol,
@@ -189,11 +208,13 @@ export function MarketDataPage() {
         }),
       }),
     onSuccess: (res, provider) => {
+      const sourceText =
+        res.providerLabel ||
+        (provider === 'moomoo' ? 'MoomooProvider' : 'Yahoo Finance');
+      const note = res.fallbackNote ? ` (${res.fallbackNote})` : '';
       setStatusMessage({
         ok: true,
-        text: `Synced ${res.quality.barCount.toLocaleString()} bars (${timeframe}, ${adjustment}) via ${
-          provider === 'moomoo' ? 'MoomooProvider' : 'YahooProvider fallback'
-        }.`,
+        text: `Synced ${res.quality.barCount.toLocaleString()} bars (${timeframe}, ${adjustment}) via ${sourceText}${note}.`,
       });
       qc.invalidateQueries({ queryKey: ['candles', selectedSymbol] });
       qc.invalidateQueries({ queryKey: ['symbols'] });
@@ -215,6 +236,33 @@ export function MarketDataPage() {
       qc.invalidateQueries({ queryKey: ['symbols'] });
     },
     onError: (err) => setStatusMessage({ ok: false, text: err instanceof Error ? err.message : 'CSV import failed.' }),
+  });
+
+  const saveEarningsMutation = useMutation({
+    mutationFn: () =>
+      apiFetch('/api/earnings', {
+        method: 'POST',
+        body: JSON.stringify({
+          symbol: selectedSymbol,
+          earnings_date: earnDate,
+          timing: earnTiming,
+        }),
+      }),
+    onSuccess: () => {
+      setStatusMessage({ ok: true, text: `Updated earnings date for ${selectedSymbol} (${earnDate} ${earnTiming}).` });
+      qc.invalidateQueries({ queryKey: ['symbols'] });
+    },
+    onError: (err) => setStatusMessage({ ok: false, text: err instanceof Error ? err.message : 'Failed to save earnings date.' }),
+  });
+
+  const clearEarningsMutation = useMutation({
+    mutationFn: () => apiFetch(`/api/earnings/${encodeURIComponent(selectedSymbol)}`, { method: 'DELETE' }),
+    onSuccess: () => {
+      setEarnDate('');
+      setStatusMessage({ ok: true, text: `Cleared earnings calendar date for ${selectedSymbol}.` });
+      qc.invalidateQueries({ queryKey: ['symbols'] });
+    },
+    onError: (err) => setStatusMessage({ ok: false, text: err instanceof Error ? err.message : 'Failed to clear earnings date.' }),
   });
 
   const chartData = useMemo(() => {
@@ -251,8 +299,16 @@ export function MarketDataPage() {
   };
 
   const symbols = symbolsQuery.data?.symbols ?? [];
+  const selectedMeta = symbols.find((s) => s.symbol === selectedSymbol) ?? null;
+  const activeSource = classifyDataSource(candlesQuery.data?.dataset?.provider ?? selectedMeta?.provider);
   const quality = candlesQuery.data?.quality;
   const latestBar = chartData[chartData.length - 1];
+
+  useEffect(() => {
+    setEarnDate(selectedMeta?.earnings_date ?? '');
+    const t = selectedMeta?.earnings_timing;
+    setEarnTiming(t === 'BMO' || t === 'AMC' || t === 'TBD' ? t : 'AMC');
+  }, [selectedSymbol, selectedMeta?.earnings_date, selectedMeta?.earnings_timing]);
 
   return (
     <div className="space-y-6">
@@ -283,7 +339,8 @@ export function MarketDataPage() {
             onClick={() => syncMutation.mutate('yahoo')}
             className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg bg-[#111827] hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-medium cursor-pointer whitespace-nowrap"
           >
-            <span>Yahoo Fallback</span>
+            <RefreshCw className={`w-3.5 h-3.5 text-emerald-400 ${syncMutation.isPending ? 'animate-spin' : ''}`} />
+            <span>Yahoo Live Sync</span>
           </button>
           <button
             type="button"
@@ -350,10 +407,10 @@ export function MarketDataPage() {
         </div>
       )}
 
-      {/* Main Split: Watchlist + Charts */}
+      {/* Main Split: Watchlist + Charts (Chart-first on mobile) */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
-        {/* Left: Watchlist & Add Symbol */}
-        <aside className="xl:col-span-3 space-y-4">
+        {/* Left on Desktop / Second on Mobile: Watchlist & Add Symbol */}
+        <aside className="order-2 xl:order-1 xl:col-span-3 space-y-4">
           <div className="p-3.5 rounded-xl bg-[#111827] border border-slate-800 space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
@@ -438,12 +495,41 @@ export function MarketDataPage() {
                       onClick={() => setSelectedSymbol(s.symbol)}
                       className="flex-1 text-left min-w-0 cursor-pointer"
                     >
-                      <p className={`font-mono text-sm font-semibold ${active ? 'text-blue-300' : 'text-slate-100'}`}>
-                        {s.symbol}
-                      </p>
+                      <div className="flex items-center justify-between gap-2">
+                        <p className={`font-mono text-sm font-semibold ${active ? 'text-blue-300' : 'text-slate-100'}`}>
+                          {s.symbol}
+                        </p>
+                        {typeof s.rs_rating === 'number' && (
+                          <span
+                            className={`text-[11px] font-mono tabular-nums ${
+                              s.rs_rating >= 80
+                                ? 'text-emerald-400 font-semibold'
+                                : s.rs_rating >= 60
+                                  ? 'text-blue-300'
+                                  : 'text-slate-500'
+                            }`}
+                          >
+                            RS {s.rs_rating}
+                          </span>
+                        )}
+                      </div>
                       <p className="text-xs text-slate-400 truncate">{s.name}</p>
-                      <p className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5">
+                      <p className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5 truncate">
                         {(s.bar_count ?? 0).toLocaleString()} bars · {s.asset_class}
+                        {s.earnings_date ? (
+                          <span
+                            className={
+                              s.days_to_earnings !== null &&
+                              s.days_to_earnings !== undefined &&
+                              s.days_to_earnings >= 0 &&
+                              s.days_to_earnings <= 5
+                                ? ' text-amber-400'
+                                : ' text-slate-400'
+                            }
+                          >
+                            {' '}· Earn {s.earnings_date.slice(5)}
+                          </span>
+                        ) : null}
                       </p>
                     </button>
                     <button
@@ -540,24 +626,61 @@ export function MarketDataPage() {
           </form>
         </aside>
 
-        {/* Right: Candlestick Chart, Overlays, Sub-Panels & Data Quality */}
-        <div className="xl:col-span-9 space-y-4">
+        {/* Right on Desktop / First on Mobile: Candlestick Chart, Overlays, Sub-Panels & Data Quality */}
+        <div className="order-1 xl:order-2 xl:col-span-9 space-y-4">
+          {/* Mobile Quick Symbol Strip (instant switching without scrolling down to watchlist) */}
+          <div className="xl:hidden flex items-center gap-1.5 overflow-x-auto pb-1 -mx-0.5 px-0.5">
+            {symbols.map((s) => {
+              const active = s.symbol === selectedSymbol;
+              return (
+                <button
+                  key={s.symbol}
+                  type="button"
+                  onClick={() => setSelectedSymbol(s.symbol)}
+                  className={`min-h-[38px] px-3 rounded-lg font-mono text-xs font-semibold shrink-0 cursor-pointer transition-colors border ${
+                    active
+                      ? 'bg-blue-600 border-blue-500 text-white'
+                      : 'bg-[#111827] border-slate-800 text-slate-300 hover:text-slate-100'
+                  }`}
+                >
+                  {s.symbol}
+                </button>
+              );
+            })}
+          </div>
+
           {/* Controls Strip */}
-          <div className="p-4 rounded-xl bg-[#111827] border border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div className="p-3.5 sm:p-4 rounded-xl bg-[#111827] border border-slate-800 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-mono text-lg font-semibold text-slate-50 mr-1">{selectedSymbol}</span>
               {latestBar && (
-                <span className="font-mono tabular-nums text-sm text-slate-300 mr-2">
+                <span className="font-mono tabular-nums text-sm text-slate-300 mr-1">
                   {fmtCurrency(latestBar.close)}
                 </span>
               )}
-              <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0B0F17] border border-slate-800">
+              {typeof selectedMeta?.rs_rating === 'number' && (
+                <span
+                  className={`font-mono tabular-nums text-xs ${
+                    selectedMeta.rs_rating >= 80
+                      ? 'text-emerald-400 font-semibold'
+                      : selectedMeta.rs_rating >= 60
+                        ? 'text-blue-300'
+                        : 'text-slate-400'
+                  }`}
+                >
+                  · RS {selectedMeta.rs_rating} vs SPY
+                </span>
+              )}
+              <span className={`text-xs font-medium mr-2 ${activeSource.toneClass}`}>
+                · {activeSource.label}
+              </span>
+              <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0B0F17] border border-slate-800 overflow-x-auto max-w-full">
                 {TIMEFRAMES.map((tf) => (
                   <button
                     key={tf}
                     type="button"
                     onClick={() => setTimeframe(tf)}
-                    className={`px-2.5 py-1 rounded text-xs font-mono cursor-pointer transition-colors ${
+                    className={`min-h-[36px] sm:min-h-0 px-2.5 py-1 rounded text-xs font-mono cursor-pointer transition-colors shrink-0 ${
                       timeframe === tf
                         ? 'bg-blue-600 text-white font-medium'
                         : 'text-slate-400 hover:text-slate-200'
@@ -596,6 +719,25 @@ export function MarketDataPage() {
             </div>
           </div>
 
+          {!activeSource.isLive && (
+            <div className="px-4 py-2.5 rounded-lg bg-amber-950/30 border border-amber-800/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-200">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+                <span>
+                  <strong className="font-semibold text-amber-100">{selectedSymbol}</strong> is currently using seeded demo bars ({timeframe}). Sync live market data before making research conclusions.
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={syncMutation.isPending}
+                onClick={() => syncMutation.mutate('yahoo')}
+                className="text-xs font-medium text-emerald-300 hover:text-emerald-200 underline underline-offset-2 cursor-pointer whitespace-nowrap self-start sm:self-auto"
+              >
+                {syncMutation.isPending ? 'Syncing...' : 'Sync Live Yahoo Now'}
+              </button>
+            </div>
+          )}
+
           {/* Overlay Selector Bar */}
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2 px-1 text-xs text-slate-300">
             <span className="text-slate-500">Overlays:</span>
@@ -622,8 +764,8 @@ export function MarketDataPage() {
           </div>
 
           {/* Price Candlestick + Overlays Chart */}
-          <div className="p-4 rounded-xl bg-[#111827] border border-slate-800 space-y-4">
-            <div className="h-[310px] w-full" data-testid="candlestick-chart">
+          <div className="p-3.5 sm:p-4 rounded-xl bg-[#111827] border border-slate-800 space-y-4">
+            <div className="h-[240px] sm:h-[310px] w-full" data-testid="candlestick-chart">
               <ResponsiveContainer width="100%" height="100%">
                 <ComposedChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
                   <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" vertical={false} />
@@ -641,7 +783,10 @@ export function MarketDataPage() {
                       border: '1px solid #334155',
                       borderRadius: '8px',
                       fontSize: '12px',
+                      color: '#E2E8F0',
                     }}
+                    itemStyle={{ color: '#E2E8F0' }}
+                    labelStyle={{ color: '#94A3B8', marginBottom: '4px' }}
                     formatter={(value: any, name?: any) => {
                       const labelName = String(name ?? '');
                       if (labelName === 'candleRange' && Array.isArray(value)) {
@@ -737,9 +882,9 @@ export function MarketDataPage() {
             </div>
           </div>
 
-          {/* Data Quality & Corporate Actions Footer */}
+          {/* Data Quality, Corporate Actions & Earnings Gap Guard Footer */}
           {quality && (
-            <div className="p-5 rounded-xl bg-[#111827] border border-slate-800 grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="p-5 rounded-xl bg-[#111827] border border-slate-800 grid grid-cols-1 lg:grid-cols-3 gap-6">
               <div>
                 <h3 className="text-sm font-semibold text-slate-100">Dataset Integrity Diagnostics</h3>
                 <dl className="mt-3 grid grid-cols-2 gap-y-2 text-xs">
@@ -772,6 +917,49 @@ export function MarketDataPage() {
                       {ca.action_date} · {ca.action_type.toUpperCase()} ({ca.ratio}:1) — {ca.notes}
                     </p>
                   ))}
+                </div>
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">Earnings Gap Guard ({selectedSymbol})</h3>
+                <p className="mt-1 text-xs text-slate-400">
+                  Track upcoming earnings dates to flag overnight gap risk in the Daily Scanner.
+                </p>
+                <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+                  <input
+                    type="date"
+                    aria-label={`Earnings date for ${selectedSymbol}`}
+                    value={earnDate}
+                    onChange={(e) => setEarnDate(e.target.value)}
+                    className="h-8 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+                  />
+                  <select
+                    aria-label={`Earnings timing for ${selectedSymbol}`}
+                    value={earnTiming}
+                    onChange={(e) => setEarnTiming(e.target.value as 'BMO' | 'AMC' | 'TBD')}
+                    className="h-8 px-2 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+                  >
+                    <option value="AMC">AMC</option>
+                    <option value="BMO">BMO</option>
+                    <option value="TBD">TBD</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!earnDate || saveEarningsMutation.isPending}
+                    onClick={() => saveEarningsMutation.mutate()}
+                    className="h-8 px-3 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium cursor-pointer whitespace-nowrap"
+                  >
+                    Save
+                  </button>
+                  {selectedMeta?.earnings_date && (
+                    <button
+                      type="button"
+                      disabled={clearEarningsMutation.isPending}
+                      onClick={() => clearEarningsMutation.mutate()}
+                      className="h-8 px-2.5 rounded border border-slate-700 hover:bg-slate-800 text-slate-300 cursor-pointer whitespace-nowrap"
+                    >
+                      Clear
+                    </button>
+                  )}
                 </div>
               </div>
             </div>

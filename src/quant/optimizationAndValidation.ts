@@ -1,4 +1,4 @@
-import { runBacktest } from './backtester';
+import { runBacktest } from './backtester.ts';
 import type {
   ApprovalGateCheck,
   BacktestConfig,
@@ -12,7 +12,7 @@ import type {
   StressTestRow,
   ValidationResult,
   WalkForwardWindowResult,
-} from './types';
+} from './types.ts';
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;

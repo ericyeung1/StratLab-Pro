@@ -16,22 +16,61 @@ export function setUnauthorizedHandler(fn: () => void): void {
 
 const API_BASE = import.meta.env.VITE_API_BASE || '';
 
+export interface ApiFetchOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
 export async function apiFetch<T = any>(
   path: string,
-  options: RequestInit = {}
+  options: ApiFetchOptions = {}
 ): Promise<T> {
-  const headers = new Headers(options.headers || {});
-  if (!headers.has('Content-Type') && options.body && typeof options.body === 'string') {
+  const { timeoutMs = 45_000, signal: callerSignal, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers || {});
+  if (!headers.has('Content-Type') && fetchOptions.body && typeof fetchOptions.body === 'string') {
     headers.set('Content-Type', 'application/json');
   }
   if (sessionToken) {
     headers.set('Authorization', `Bearer ${sessionToken}`);
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer =
+    timeoutMs > 0
+      ? window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...fetchOptions,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error('Request timed out. The server took too long to respond — please try again.');
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Request was cancelled.');
+    }
+    throw new Error('Unable to reach the ApexSwing Lab server. Check your connection and retry.');
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
+    if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
+  }
 
   if (res.status === 401 && path !== '/api/auth/login' && path !== '/api/auth/register') {
     sessionToken = null;
@@ -84,6 +123,28 @@ export function fmtNum(val: number | null | undefined, digits = 2): string {
     minimumFractionDigits: digits,
     maximumFractionDigits: digits,
   });
+}
+
+export function csvCell(val: unknown): string {
+  const s = String(val ?? '');
+  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
+export function classifyDataSource(provider: string | null | undefined): {
+  label: string;
+  shortLabel: string;
+  isLive: boolean;
+  toneClass: string;
+} {
+  const p = (provider || '').toLowerCase();
+  if (p.includes('yahoo')) {
+    return { label: 'Live Yahoo', shortLabel: 'Live', isLive: true, toneClass: 'text-emerald-400' };
+  }
+  if (p.includes('csv')) {
+    return { label: 'CSV Import', shortLabel: 'CSV', isLive: true, toneClass: 'text-sky-400' };
+  }
+  return { label: 'Simulated Seed', shortLabel: 'Simulated', isLive: false, toneClass: 'text-amber-400' };
 }
 
 export function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {

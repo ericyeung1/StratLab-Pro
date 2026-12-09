@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { AlertTriangle, Plus, Trash2 } from 'lucide-react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { AlertTriangle, Plus, Trash2, Send, CheckCircle2, ArrowUpRight } from 'lucide-react';
 import { apiFetch, fmtCurrency, fmtPct } from '../lib/api';
 import { SingleSymbolPicker, type TrackedSymbolItem } from '../components/SymbolSelector';
 import { simulatePortfolioRisk } from '../quant/optimizationAndValidation';
@@ -14,7 +14,8 @@ interface PositionItem {
   leverageFactor: number;
 }
 
-export function RiskSimulatorPage() {
+export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => void } = {}) {
+  const qc = useQueryClient();
   const [plannedSymbol, setPlannedSymbol] = useState('SOXL');
   const [accountEquity, setAccountEquity] = useState(25000);
   const [riskPerTradePct, setRiskPerTradePct] = useState(1.0);
@@ -25,6 +26,7 @@ export function RiskSimulatorPage() {
   const [maxPositionPctEquity, setMaxPositionPctEquity] = useState(20);
   const [positions, setPositions] = useState<PositionItem[]>([]);
   const [loadedFromPaper, setLoadedFromPaper] = useState(false);
+  const [stageNotice, setStageNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const handleSelectSymbol = async (item: TrackedSymbolItem) => {
     setPlannedSymbol(item.symbol);
@@ -74,6 +76,46 @@ export function RiskSimulatorPage() {
       }),
     [accountEquity, riskPerTradePct, entryPrice, stopPrice, instrumentType, leverageFactor, maxPositionPctEquity, positions]
   );
+
+  const plannedDirection: 'long' | 'short' = entryPrice >= stopPrice ? 'long' : 'short';
+  const plannedTarget2R = useMemo(() => {
+    const dist = Math.abs(entryPrice - stopPrice);
+    if (dist <= 0 || entryPrice <= 0) return null;
+    const target = plannedDirection === 'long' ? entryPrice + dist * 2 : entryPrice - dist * 2;
+    return target > 0 ? Number(target.toFixed(2)) : null;
+  }, [entryPrice, stopPrice, plannedDirection]);
+
+  const stagePaperOrderMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<{ id: number }>('/api/paper-orders', {
+        method: 'POST',
+        body: JSON.stringify({
+          symbol: plannedSymbol.trim().toUpperCase(),
+          direction: plannedDirection,
+          strategy_name: `Risk Simulator Sized (${riskPerTradePct}% risk)`,
+          entry_price: Number(entryPrice.toFixed(2)),
+          shares: Math.max(1, Math.floor(sim.recommendedShares)),
+          stop_price: Number(stopPrice.toFixed(2)),
+          target_price: plannedTarget2R,
+          leverage_factor: instrumentType === 'leveraged_etf' ? leverageFactor : 1,
+        }),
+      }),
+    onSuccess: () => {
+      setStageNotice({
+        ok: true,
+        text: `Staged ${sim.recommendedShares.toLocaleString()} sh ${plannedSymbol} (${plannedDirection.toUpperCase()}) at ${fmtCurrency(entryPrice)} with stop ${fmtCurrency(stopPrice)} to Paper Blotter.`,
+      });
+      qc.invalidateQueries({ queryKey: ['paper-orders'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+      qc.invalidateQueries({ queryKey: ['risk-portfolio'] });
+    },
+    onError: (err) => {
+      setStageNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Unable to stage paper order.',
+      });
+    },
+  });
 
   const addEmptyPosition = () => {
     setPositions((prev) => [
@@ -352,6 +394,65 @@ export function RiskSimulatorPage() {
               </p>
             </div>
           </div>
+
+          {/* One-click Stage to Paper Blotter Bar */}
+          <div className="p-4 rounded-xl bg-[#111827] border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-slate-100">
+                Ready to Paper Track: <span className="font-mono text-blue-300">{plannedSymbol}</span>{' '}
+                <span className="uppercase text-slate-400">({plannedDirection})</span>
+              </p>
+              <p className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
+                {sim.recommendedShares.toLocaleString()} sh · Entry {fmtCurrency(entryPrice)} · Stop {fmtCurrency(stopPrice)}
+                {plannedTarget2R ? ` · 2R Target ${fmtCurrency(plannedTarget2R)}` : ''}
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={
+                stagePaperOrderMutation.isPending ||
+                sim.recommendedShares < 1 ||
+                entryPrice <= 0 ||
+                stopPrice <= 0 ||
+                entryPrice === stopPrice
+              }
+              onClick={() => stagePaperOrderMutation.mutate()}
+              className="h-10 px-4 inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+            >
+              <Send className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{stagePaperOrderMutation.isPending ? 'Staging...' : 'Stage to Paper Blotter'}</span>
+            </button>
+          </div>
+
+          {stageNotice && (
+            <div
+              role="status"
+              className={`p-3.5 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                stageNotice.ok
+                  ? 'bg-emerald-950/40 border-emerald-800/60 text-emerald-200'
+                  : 'bg-red-950/40 border-red-800/60 text-red-200'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {stageNotice.ok ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                )}
+                <span>{stageNotice.text}</span>
+              </div>
+              {stageNotice.ok && onOpenBlotter && (
+                <button
+                  type="button"
+                  onClick={onOpenBlotter}
+                  className="inline-flex items-center gap-1 text-emerald-300 hover:text-emerald-200 font-medium cursor-pointer whitespace-nowrap self-start sm:self-auto"
+                >
+                  <span>Open Blotter</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
 
           {sim.warnings.length > 0 && (
             <div className="p-4 rounded-xl bg-amber-950/35 border border-amber-700/50 space-y-1.5 text-xs text-amber-200">

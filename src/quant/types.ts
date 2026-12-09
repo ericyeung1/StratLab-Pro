@@ -38,6 +38,8 @@ export interface IndicatorSeries {
   sma50: (number | null)[];
   sma200: (number | null)[];
   rsi14: (number | null)[];
+  rsi2: (number | null)[];
+  adx14: (number | null)[];
   stochK: (number | null)[];
   stochD: (number | null)[];
   macdLine: (number | null)[];
@@ -60,9 +62,13 @@ export interface ConditionRule {
   stoch_k_below?: number;
   rsi_below?: number;
   rsi_above?: number;
+  rsi2_below?: number;
+  rsi2_above?: number;
+  adx_above?: number;
   close_above_ema?: number;
   close_below_ema?: number;
   close_above_sma?: number;
+  close_below_sma?: number;
   ema_fast_above_slow?: boolean;
   macd_histogram_turns_positive?: boolean;
   macd_histogram_turns_negative?: boolean;
@@ -72,6 +78,11 @@ export interface ConditionRule {
   close_below_bb_lower?: boolean;
   close_above_bb_upper?: boolean;
   volume_above_sma_mult?: number;
+  prior_momentum_min_pct?: number;
+  volatility_contraction_max_ratio?: number;
+  market_above_sma?: number;
+  market_ema_uptrend?: boolean;
+  min_rs_rating?: number;
   time_stop_days?: number;
   trailing_stop_pct?: number;
   take_profit_pct?: number;
@@ -103,6 +114,10 @@ export interface StrategySpec {
     stop_loss_pct: number;
     take_profit_pct?: number;
     trailing_stop_pct?: number;
+    scale_out_pct?: number;
+    scale_out_at_r?: number;
+    scale_out_after_days?: number;
+    move_stop_to_breakeven_at_r?: number;
     daily_loss_limit_pct: number;
   };
   costs: {
@@ -136,6 +151,7 @@ export interface BacktestConfig {
   sameBarResolution: 'stop_first' | 'target_first';
   seed?: number;
   parameterOverrides?: Record<string, number>;
+  benchmarkBars?: OHLCVBar[];
 }
 
 export interface BacktestTrade {
@@ -384,4 +400,44 @@ export interface RiskSimulationOutput {
     exceedsPlannedStopByDollar: number;
   }>;
   warnings: string[];
+}
+
+export interface PortfolioBlendComponent {
+  strategyId: number;
+  strategyName: string;
+  weightPct: number;
+  symbols: string[];
+  totalReturnPct: number;
+  cagrPct: number;
+  sharpeRatio: number;
+  maxDrawdownPct: number;
+  winRatePct: number;
+  profitFactor: number;
+  totalTrades: number;
+}
+
+export interface PortfolioBlendPoint {
+  date: string;
+  blendedEquity: number;
+  benchmarkEquity: number;
+  drawdownPct: number;
+  components: Record<string, number>;
+}
+
+export interface PortfolioBlendResult {
+  initialCapital: number;
+  finalEquity: number;
+  totalReturnPct: number;
+  cagrPct: number;
+  sharpeRatio: number;
+  sortinoRatio: number;
+  maxDrawdownPct: number;
+  bestSingleMaxDrawdownPct: number;
+  avgComponentMaxDrawdownPct: number;
+  drawdownReductionPct: number;
+  totalTrades: number;
+  avgPairwiseCorrelation: number;
+  components: PortfolioBlendComponent[];
+  correlationMatrix: Record<string, Record<string, number>>;
+  equityCurve: PortfolioBlendPoint[];
 }

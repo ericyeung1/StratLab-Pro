@@ -23,6 +23,10 @@ interface SettingsResponse {
     backup_dir: string;
     live_trading_enabled: false;
     single_user_mode: boolean;
+    webhook_configured?: boolean;
+    webhook_url_masked?: string;
+    webhook_enabled?: boolean;
+    earnings_blackout_days?: number;
     approvalCriteria: {
       minTrades: number;
       minOosExpectancyR: number;
@@ -67,6 +71,9 @@ export function SettingsPage() {
   const [maxDd, setMaxDd] = useState(25);
   const [minPf, setMinPf] = useState(1.15);
   const [minSharpe, setMinSharpe] = useState(0.5);
+  const [earningsBlackoutDays, setEarningsBlackoutDays] = useState(5);
+  const [webhookUrl, setWebhookUrl] = useState('');
+  const [webhookEnabled, setWebhookEnabled] = useState(false);
 
   // Moomoo controls
   const [authMode, setAuthMode] = useState<'oauth_pkce' | 'opend_gateway'>('oauth_pkce');
@@ -95,6 +102,8 @@ export function SettingsPage() {
       setDataDir(s.data_dir);
       setBackupDir(s.backup_dir);
       setSingleUser(s.single_user_mode);
+      setEarningsBlackoutDays(s.earnings_blackout_days ?? 5);
+      setWebhookEnabled(Boolean(s.webhook_enabled));
       if (s.approvalCriteria) {
         setMinTrades(s.approvalCriteria.minTrades ?? 20);
         setMinExpR(s.approvalCriteria.minOosExpectancyR ?? 0.05);
@@ -109,7 +118,7 @@ export function SettingsPage() {
   }, [settingsQuery.data]);
 
   const saveSettingsMutation = useMutation({
-    mutationFn: () =>
+    mutationFn: (opts?: { clearWebhook?: boolean }) =>
       apiFetch('/api/settings', {
         method: 'PUT',
         body: JSON.stringify({
@@ -121,6 +130,13 @@ export function SettingsPage() {
           data_dir: dataDir,
           backup_dir: backupDir,
           single_user_mode: singleUser,
+          earnings_blackout_days: earningsBlackoutDays,
+          webhook_enabled: opts?.clearWebhook ? false : webhookEnabled,
+          ...(opts?.clearWebhook
+            ? { clear_webhook_url: true }
+            : webhookUrl.trim()
+              ? { webhook_url: webhookUrl.trim() }
+              : {}),
           approvalCriteria: {
             minTrades,
             minOosExpectancyR: minExpR,
@@ -130,12 +146,28 @@ export function SettingsPage() {
           },
         }),
       }),
-    onSuccess: () => {
-      setNotice({ ok: true, text: 'Workspace defaults and validation approval criteria saved.' });
+    onSuccess: (_res, opts) => {
+      setWebhookUrl('');
+      setNotice({
+        ok: true,
+        text: opts?.clearWebhook
+          ? 'Cleared saved webhook URL and disabled outbound alerts.'
+          : 'Workspace defaults, alert settings, and validation criteria saved.',
+      });
       qc.invalidateQueries({ queryKey: ['settings'] });
       qc.invalidateQueries({ queryKey: ['dashboard'] });
     },
     onError: (err) => setNotice({ ok: false, text: err instanceof Error ? err.message : 'Save failed.' }),
+  });
+
+  const testWebhookMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<{ ok: boolean; message: string }>('/api/alerts/webhook/test', {
+        method: 'POST',
+        body: JSON.stringify(webhookUrl.trim() ? { webhook_url: webhookUrl.trim() } : {}),
+      }),
+    onSuccess: (res) => setNotice({ ok: true, text: res.message || 'Test alert delivered.' }),
+    onError: (err) => setNotice({ ok: false, text: err instanceof Error ? err.message : 'Webhook test failed.' }),
   });
 
   const connectMoomooMutation = useMutation({
@@ -187,11 +219,20 @@ export function SettingsPage() {
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      const res = await apiFetch<{ restoredJournals: number }>('/api/backup/restore', {
+      const res = await apiFetch<{
+        restoredStrategies?: number;
+        restoredSymbols?: number;
+        restoredEarnings?: number;
+        restoredPaperOrders?: number;
+        restoredJournals?: number;
+      }>('/api/backup/restore', {
         method: 'POST',
         body: JSON.stringify(parsed),
       });
-      setNotice({ ok: true, text: `Backup restored (${res.restoredJournals} journal record(s) processed).` });
+      setNotice({
+        ok: true,
+        text: `Full backup restored: ${res.restoredStrategies ?? 0} strategies, ${res.restoredSymbols ?? 0} symbols, ${res.restoredEarnings ?? 0} earnings dates, ${res.restoredPaperOrders ?? 0} paper orders, ${res.restoredJournals ?? 0} journal trades.`,
+      });
       qc.invalidateQueries();
     } catch (err) {
       setNotice({ ok: false, text: err instanceof Error ? err.message : 'Restore failed: invalid backup JSON.' });
@@ -250,24 +291,26 @@ export function SettingsPage() {
             </span>
           </div>
 
-          <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0B0F17] border border-slate-800">
+          <div className="grid grid-cols-2 items-center gap-1 p-1 rounded-lg bg-[#0B0F17] border border-slate-800">
             <button
               type="button"
               onClick={() => setAuthMode('oauth_pkce')}
-              className={`flex-1 py-2 rounded text-xs font-medium cursor-pointer ${
+              className={`min-h-[40px] sm:min-h-0 py-2 px-2 rounded text-xs font-medium cursor-pointer whitespace-nowrap ${
                 authMode === 'oauth_pkce' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              OAuth 2.1 + PKCE (Preferred)
+              <span className="sm:hidden">OAuth 2.1 PKCE</span>
+              <span className="hidden sm:inline">OAuth 2.1 + PKCE (Preferred)</span>
             </button>
             <button
               type="button"
               onClick={() => setAuthMode('opend_gateway')}
-              className={`flex-1 py-2 rounded text-xs font-medium cursor-pointer ${
+              className={`min-h-[40px] sm:min-h-0 py-2 px-2 rounded text-xs font-medium cursor-pointer whitespace-nowrap ${
                 authMode === 'opend_gateway' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              OpenD Local Gateway (Fallback)
+              <span className="sm:hidden">OpenD Gateway</span>
+              <span className="hidden sm:inline">OpenD Local Gateway (Fallback)</span>
             </button>
           </div>
 
@@ -388,7 +431,7 @@ export function SettingsPage() {
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          saveSettingsMutation.mutate();
+          saveSettingsMutation.mutate(undefined);
         }}
         className="p-5 rounded-xl bg-[#111827] border border-slate-800 space-y-5"
       >
@@ -461,6 +504,85 @@ export function SettingsPage() {
           </div>
         </div>
 
+        {/* EOD Webhook Alerts & Earnings Gap Guard */}
+        <div className="pt-4 border-t border-slate-800 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-medium text-slate-200">
+                EOD Scanner Webhook Alerts & Earnings Gap Guard
+              </p>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Supports HTTPS Discord, Slack, or Telegram webhook endpoints. Saved URLs are masked and excluded from backup exports.
+              </p>
+            </div>
+            {settingsQuery.data?.settings.webhook_configured && (
+              <span className="text-[11px] font-mono text-emerald-400">
+                Saved: {settingsQuery.data.settings.webhook_url_masked}
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 text-xs items-end">
+            <div className="lg:col-span-6">
+              <label htmlFor="set-webhook" className="block text-slate-400 mb-1">
+                Webhook URL (Discord / Slack / Telegram)
+              </label>
+              <input
+                id="set-webhook"
+                type="url"
+                value={webhookUrl}
+                onChange={(e) => setWebhookUrl(e.target.value)}
+                placeholder={
+                  settingsQuery.data?.settings.webhook_configured
+                    ? 'Leave blank to keep saved webhook, or paste a new HTTPS URL'
+                    : 'https://discord.com/api/webhooks/...'
+                }
+                className="w-full h-9 px-3 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100 placeholder:text-slate-600"
+              />
+            </div>
+            <div className="lg:col-span-2">
+              <label htmlFor="set-blackout" className="block text-slate-400 mb-1">Earnings Blackout (d)</label>
+              <input
+                id="set-blackout"
+                type="number"
+                min={0}
+                max={30}
+                value={earningsBlackoutDays}
+                onChange={(e) => setEarningsBlackoutDays(Math.max(0, Math.min(30, Number(e.target.value) || 0)))}
+                className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+              />
+            </div>
+            <div className="lg:col-span-4 flex flex-wrap items-center gap-2">
+              <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer mr-1 h-9">
+                <input
+                  type="checkbox"
+                  checked={webhookEnabled}
+                  onChange={(e) => setWebhookEnabled(e.target.checked)}
+                  className="accent-blue-500"
+                />
+                <span>Enable Push</span>
+              </label>
+              <button
+                type="button"
+                disabled={testWebhookMutation.isPending || (!webhookUrl.trim() && !settingsQuery.data?.settings.webhook_configured)}
+                onClick={() => testWebhookMutation.mutate()}
+                className="h-9 px-3 rounded-lg bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 disabled:opacity-50 text-slate-200 cursor-pointer whitespace-nowrap"
+              >
+                {testWebhookMutation.isPending ? 'Testing...' : 'Send Test Alert'}
+              </button>
+              {settingsQuery.data?.settings.webhook_configured && (
+                <button
+                  type="button"
+                  disabled={saveSettingsMutation.isPending}
+                  onClick={() => saveSettingsMutation.mutate({ clearWebhook: true })}
+                  className="h-9 px-3 rounded-lg border border-slate-700 hover:border-red-800 hover:text-red-300 text-slate-400 cursor-pointer whitespace-nowrap"
+                >
+                  Clear URL
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
         <button
           type="submit"
           disabled={saveSettingsMutation.isPending}
@@ -475,7 +597,7 @@ export function SettingsPage() {
         <section className="xl:col-span-5 p-5 rounded-xl bg-[#111827] border border-slate-800 space-y-4">
           <h2 className="text-base font-semibold text-slate-100">Database Backup & Restore</h2>
           <p className="text-xs text-slate-400 leading-relaxed">
-            Export strategies, version history, journal trades, paper positions, and settings as a portable JSON snapshot (excludes passwords and secrets).
+            Export and atomically restore strategies, version history, tracked symbols, earnings dates, paper orders, and journal trades as a portable JSON snapshot (excludes credentials and webhook URLs).
           </p>
           <div className="flex flex-wrap items-center gap-3">
             <button

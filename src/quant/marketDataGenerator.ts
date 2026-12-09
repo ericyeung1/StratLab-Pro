@@ -1,4 +1,4 @@
-import type { AdjustmentType, OHLCVBar, Timeframe } from './types';
+import type { AdjustmentType, OHLCVBar, Timeframe } from './types.ts';
 
 function hashSeed(input: string): number {
   let h = 2166136261;

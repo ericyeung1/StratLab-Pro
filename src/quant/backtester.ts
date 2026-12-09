@@ -2,8 +2,9 @@ import {
   computeAllIndicators,
   computeDonchian,
   computeEMA,
+  computeRelativeStrengthSeries,
   computeSMA,
-} from './indicators';
+} from './indicators.ts';
 import type {
   BacktestConfig,
   BacktestMetrics,
@@ -16,7 +17,7 @@ import type {
   MonthlyReturnCell,
   OHLCVBar,
   StrategySpec,
-} from './types';
+} from './types.ts';
 
 function fnv1aHash(str: string): string {
   let h = 2166136261;
@@ -34,6 +35,15 @@ interface DynamicIndicatorCache {
   donchianLow: Map<number, (number | null)[]>;
 }
 
+interface MarketBenchmarkContext {
+  bars: OHLCVBar[];
+  closes: number[];
+  ema9: (number | null)[];
+  ema21: (number | null)[];
+  smaCache: Map<number, (number | null)[]>;
+  byDate: Map<string, number>;
+}
+
 interface OpenPosition {
   symbol: string;
   direction: 'long' | 'short';
@@ -41,6 +51,7 @@ interface OpenPosition {
   entryDate: string;
   entryBarIdx: number;
   entryPrice: number;
+  lastKnownPrice: number;
   shares: number;
   stopPrice: number;
   initialRiskPerShare: number;
@@ -48,6 +59,8 @@ interface OpenPosition {
   troughPrice: number;
   entryCommission: number;
   entrySlippage: number;
+  scaledOut: boolean;
+  movedToBreakeven: boolean;
   volatilityRegime: 'Low' | 'Normal' | 'High';
   marketRegime: 'Uptrend' | 'Sideways' | 'Downtrend';
 }
@@ -94,7 +107,9 @@ function evaluateRule(
   closes: number[],
   ind: IndicatorSeries,
   cache: DynamicIndicatorCache,
-  pos?: OpenPosition
+  pos?: OpenPosition,
+  marketCtx?: MarketBenchmarkContext | null,
+  rsSeries?: (number | null)[] | null
 ): boolean {
   if (i < 1) return false;
   const bar = bars[i];
@@ -149,6 +164,24 @@ function evaluateRule(
     return r > rule.rsi_above;
   }
 
+  if (rule.rsi2_below !== undefined) {
+    const r2 = ind.rsi2[i];
+    if (r2 === null) return false;
+    return r2 < rule.rsi2_below;
+  }
+
+  if (rule.rsi2_above !== undefined) {
+    const r2 = ind.rsi2[i];
+    if (r2 === null) return false;
+    return r2 > rule.rsi2_above;
+  }
+
+  if (rule.adx_above !== undefined) {
+    const adx = ind.adx14[i];
+    if (adx === null) return false;
+    return adx > rule.adx_above;
+  }
+
   if (rule.close_above_ema !== undefined) {
     const ema = getDynamicEma(closes, rule.close_above_ema, cache)[i];
     if (ema === null) return false;
@@ -165,6 +198,12 @@ function evaluateRule(
     const sma = getDynamicSma(closes, rule.close_above_sma, cache)[i];
     if (sma === null) return false;
     return bar.close > sma;
+  }
+
+  if (rule.close_below_sma !== undefined) {
+    const sma = getDynamicSma(closes, rule.close_below_sma, cache)[i];
+    if (sma === null) return false;
+    return bar.close < sma;
   }
 
   if (rule.ema_fast_above_slow !== undefined) {
@@ -226,6 +265,61 @@ function evaluateRule(
     return bar.volume > vs * rule.volume_above_sma_mult;
   }
 
+  if (rule.prior_momentum_min_pct !== undefined) {
+    const lookbackShort = Math.max(0, i - 21);
+    const lookbackMed = Math.max(0, i - 63);
+    const baseShort = bars[lookbackShort]?.close ?? 0;
+    const baseMed = bars[lookbackMed]?.close ?? 0;
+    const retShort = baseShort > 0 ? ((bar.close - baseShort) / baseShort) * 100 : -999;
+    const retMed = baseMed > 0 ? ((bar.close - baseMed) / baseMed) * 100 : -999;
+    return Math.max(retShort, retMed) >= rule.prior_momentum_min_pct;
+  }
+
+  if (rule.volatility_contraction_max_ratio !== undefined) {
+    if (i < 20) return false;
+    let shortSum = 0;
+    let longSum = 0;
+    for (let k = i - 4; k <= i; k++) shortSum += bars[k].high - bars[k].low;
+    for (let k = i - 19; k <= i; k++) longSum += bars[k].high - bars[k].low;
+    const shortAvg = shortSum / 5;
+    const longAvg = longSum / 20;
+    if (longAvg <= 0) return false;
+    return shortAvg / longAvg <= rule.volatility_contraction_max_ratio;
+  }
+
+  if (rule.market_above_sma !== undefined) {
+    if (!marketCtx) return true;
+    const dateKey = bar.timestamp.slice(0, 10);
+    const mIdx = marketCtx.byDate.get(dateKey);
+    if (mIdx === undefined) return false;
+    let smaArr = marketCtx.smaCache.get(rule.market_above_sma);
+    if (!smaArr) {
+      smaArr = computeSMA(marketCtx.closes, rule.market_above_sma);
+      marketCtx.smaCache.set(rule.market_above_sma, smaArr);
+    }
+    const smaVal = smaArr[mIdx];
+    if (smaVal === null) return false;
+    return marketCtx.bars[mIdx].close > smaVal;
+  }
+
+  if (rule.market_ema_uptrend !== undefined) {
+    if (!marketCtx) return true;
+    const dateKey = bar.timestamp.slice(0, 10);
+    const mIdx = marketCtx.byDate.get(dateKey);
+    if (mIdx === undefined) return false;
+    const fast = marketCtx.ema9[mIdx];
+    const slow = marketCtx.ema21[mIdx];
+    if (fast === null || slow === null) return false;
+    return rule.market_ema_uptrend ? fast > slow : fast < slow;
+  }
+
+  if (rule.min_rs_rating !== undefined) {
+    if (!rsSeries) return true;
+    const rs = rsSeries[i];
+    if (rs === null) return false;
+    return rs >= rule.min_rs_rating;
+  }
+
   if (rule.time_stop_days !== undefined && pos) {
     return i - pos.entryBarIdx >= rule.time_stop_days;
   }
@@ -279,6 +373,9 @@ function applyParameterOverrides(spec: StrategySpec, overrides?: Record<string, 
       }
       if (overrides.ema_period !== undefined && r.close_above_ema !== undefined) {
         r.close_above_ema = Math.round(overrides.ema_period);
+      }
+      if (overrides.ema_period !== undefined && r.close_below_ema !== undefined) {
+        r.close_below_ema = Math.round(overrides.ema_period);
       }
       if (overrides.rsi_below !== undefined && r.rsi_below !== undefined) {
         r.rsi_below = overrides.rsi_below;
@@ -374,6 +471,26 @@ export function runBacktest(
     ]);
   }
 
+  // Build broad-market benchmark context (SPY) for regime gate and Relative Strength Rating
+  const rawBenchmark = (config.benchmarkBars ?? barsBySymbol['SPY'] ?? [])
+    .filter((b) => b.timestamp.slice(0, 10) <= config.endDate)
+    .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+
+  let marketCtx: MarketBenchmarkContext | null = null;
+  if (rawBenchmark.length >= 30) {
+    const bCloses = rawBenchmark.map((b) => b.close);
+    const bByDate = new Map<string, number>();
+    rawBenchmark.forEach((b, idx) => bByDate.set(b.timestamp.slice(0, 10), idx));
+    marketCtx = {
+      bars: rawBenchmark,
+      closes: bCloses,
+      ema9: computeEMA(bCloses, 9),
+      ema21: computeEMA(bCloses, 21),
+      smaCache: new Map(),
+      byDate: bByDate,
+    };
+  }
+
   // Filter bars to date range and precompute indicators per symbol
   const symData = new Map<
     string,
@@ -381,6 +498,7 @@ export function runBacktest(
       bars: OHLCVBar[];
       closes: number[];
       ind: IndicatorSeries;
+      rsSeries: (number | null)[] | null;
       cache: DynamicIndicatorCache;
       byDate: Map<string, number>;
     }
@@ -398,6 +516,7 @@ export function runBacktest(
 
     const closes = allBeforeEnd.map((b) => b.close);
     const ind = computeAllIndicators(allBeforeEnd);
+    const rsSeries = marketCtx ? computeRelativeStrengthSeries(allBeforeEnd, marketCtx.bars) : null;
     const byDate = new Map<string, number>();
     allBeforeEnd.forEach((b, idx) => {
       const d = b.timestamp.slice(0, 10);
@@ -411,6 +530,7 @@ export function runBacktest(
       bars: allBeforeEnd,
       closes,
       ind,
+      rsSeries,
       cache: {
         ema: new Map(),
         sma: new Map(),
@@ -441,10 +561,23 @@ export function runBacktest(
   const trades: BacktestTrade[] = [];
   const equityCurve: EquityPoint[] = [];
 
+  const useMarketBench = marketCtx !== null && marketCtx.bars.length > 0;
   const benchSym = symData.has('SPY') ? 'SPY' : activeSymbols[0];
-  const benchStartIdx = symData.get(benchSym)?.byDate.get(timeline[0]);
-  const benchStartPrice =
-    benchStartIdx !== undefined ? symData.get(benchSym)!.bars[benchStartIdx].close : 100;
+  let benchStartPrice = 100;
+  if (useMarketBench && marketCtx) {
+    const firstBenchClose = timeline
+      .map((d) => {
+        const idx = marketCtx!.byDate.get(d);
+        return idx !== undefined ? marketCtx!.bars[idx].close : undefined;
+      })
+      .find((v): v is number => v !== undefined);
+    benchStartPrice = firstBenchClose ?? marketCtx.bars[0].close ?? 100;
+  } else {
+    const benchStartIdx = symData.get(benchSym)?.byDate.get(timeline[0]);
+    benchStartPrice =
+      benchStartIdx !== undefined ? symData.get(benchSym)!.bars[benchStartIdx].close : 100;
+  }
+  let lastBenchPrice = benchStartPrice;
 
   let peakEquity = config.initialCapital;
   let exposedDays = 0;
@@ -578,6 +711,7 @@ export function runBacktest(
         entryDate: date,
         entryBarIdx: barIdx,
         entryPrice: fillPrice,
+        lastKnownPrice: fillPrice,
         shares,
         stopPrice,
         initialRiskPerShare: stopDist,
@@ -585,6 +719,8 @@ export function runBacktest(
         troughPrice: bar.low,
         entryCommission: entryComm,
         entrySlippage: entrySlip,
+        scaledOut: false,
+        movedToBreakeven: false,
         volatilityRegime: classifyVolatilityRegime(sd.ind.atr14[prevBarIdx], sd.bars[prevBarIdx].close),
         marketRegime: classifyMarketRegime(
           sd.bars[prevBarIdx].close,
@@ -601,6 +737,7 @@ export function runBacktest(
       const barIdx = sd.byDate.get(date);
       if (barIdx === undefined) continue;
       const bar = sd.bars[barIdx];
+      pos.lastKnownPrice = bar.close;
 
       pos.peakPrice = Math.max(pos.peakPrice, bar.high);
       pos.troughPrice = Math.min(pos.troughPrice, bar.low);
@@ -688,6 +825,113 @@ export function runBacktest(
           marketRegime: pos.marketRegime,
         });
         openPositions.delete(sym);
+        continue;
+      }
+
+      // 3b. Partial Scale-Out & Automatic Breakeven Stop Protection
+      const beTriggerR = spec.risk.move_stop_to_breakeven_at_r;
+      if (beTriggerR !== undefined && !pos.movedToBreakeven && pos.initialRiskPerShare > 0) {
+        const bePrice =
+          pos.direction === 'long'
+            ? pos.entryPrice + pos.initialRiskPerShare * beTriggerR
+            : pos.entryPrice - pos.initialRiskPerShare * beTriggerR;
+        const reachedBe = pos.direction === 'long' ? bar.high >= bePrice : bar.low <= bePrice;
+        if (reachedBe) {
+          pos.stopPrice =
+            pos.direction === 'long'
+              ? Math.max(pos.stopPrice, pos.entryPrice)
+              : Math.min(pos.stopPrice, pos.entryPrice);
+          pos.movedToBreakeven = true;
+        }
+      }
+
+      const scaleOutPct = spec.risk.scale_out_pct;
+      if (scaleOutPct !== undefined && !pos.scaledOut && pos.shares >= 2) {
+        const scaleAtR = spec.risk.scale_out_at_r;
+        const scaleAfterDays = spec.risk.scale_out_after_days;
+        const holdingNow = barIdx - pos.entryBarIdx;
+
+        let partialFillRaw: number | null = null;
+        let partialReason = '';
+
+        if (scaleAtR !== undefined && pos.initialRiskPerShare > 0) {
+          const rTarget =
+            pos.direction === 'long'
+              ? pos.entryPrice + pos.initialRiskPerShare * scaleAtR
+              : pos.entryPrice - pos.initialRiskPerShare * scaleAtR;
+          if (pos.direction === 'long' ? bar.high >= rTarget : bar.low <= rTarget) {
+            partialFillRaw = rTarget;
+            partialReason = `Partial Scale-Out (+${scaleAtR}R)`;
+          }
+        }
+        if (partialFillRaw === null && scaleAfterDays !== undefined && holdingNow >= scaleAfterDays) {
+          const isProfitable = pos.direction === 'long' ? bar.close > pos.entryPrice : bar.close < pos.entryPrice;
+          if (isProfitable) {
+            partialFillRaw = bar.close;
+            partialReason = `Partial Scale-Out (Day ${scaleAfterDays})`;
+          }
+        }
+
+        if (partialFillRaw !== null) {
+          const sellShares = Math.max(1, Math.min(pos.shares - 1, Math.floor(pos.shares * (scaleOutPct / 100))));
+          const slipMult = config.slippageBps / 10000;
+          const execPrice =
+            pos.direction === 'long' ? partialFillRaw * (1 - slipMult) : partialFillRaw * (1 + slipMult);
+          const exitSlip = Math.abs(partialFillRaw - execPrice) * sellShares;
+          const exitComm = sellShares * config.commissionPerShare;
+          const propEntryComm = pos.entryCommission * (sellShares / pos.shares);
+          const propEntrySlip = pos.entrySlippage * (sellShares / pos.shares);
+          const grossPnl =
+            pos.direction === 'long'
+              ? (execPrice - pos.entryPrice) * sellShares
+              : (pos.entryPrice - execPrice) * sellShares;
+          const totalComm = propEntryComm + exitComm;
+          const totalSlip = propEntrySlip + exitSlip;
+          const netPnl = grossPnl - totalComm;
+
+          cash +=
+            pos.direction === 'long'
+              ? execPrice * sellShares - exitComm
+              : pos.entryPrice * sellShares + grossPnl - exitComm;
+          realizedPnl += netPnl;
+          totalCommissions += exitComm;
+          totalSlippage += exitSlip;
+
+          const denomRisk = Math.max(1, pos.initialRiskPerShare * sellShares);
+          trades.push({
+            id: tradeSeq++,
+            symbol: sym,
+            direction: pos.direction,
+            signalDate: pos.signalDate,
+            entryDate: pos.entryDate,
+            exitDate: date,
+            entryPrice: Number(pos.entryPrice.toFixed(2)),
+            exitPrice: Number(execPrice.toFixed(2)),
+            shares: sellShares,
+            stopPrice: Number(pos.stopPrice.toFixed(2)),
+            grossPnl: Number(grossPnl.toFixed(2)),
+            commission: Number(totalComm.toFixed(2)),
+            slippageCost: Number(totalSlip.toFixed(2)),
+            netPnl: Number(netPnl.toFixed(2)),
+            returnPct: Number(((netPnl / Math.max(1, pos.entryPrice * sellShares)) * 100).toFixed(2)),
+            rMultiple: Number((netPnl / denomRisk).toFixed(2)),
+            holdingBars: Math.max(1, barIdx - pos.entryBarIdx),
+            exitReason: partialReason,
+            volatilityRegime: pos.volatilityRegime,
+            marketRegime: pos.marketRegime,
+          });
+
+          pos.shares -= sellShares;
+          pos.entryCommission = Math.max(0, pos.entryCommission - propEntryComm);
+          pos.entrySlippage = Math.max(0, pos.entrySlippage - propEntrySlip);
+          pos.scaledOut = true;
+          // Protect the remaining runner at breakeven automatically on scale-out
+          pos.stopPrice =
+            pos.direction === 'long'
+              ? Math.max(pos.stopPrice, pos.entryPrice)
+              : Math.min(pos.stopPrice, pos.entryPrice);
+          pos.movedToBreakeven = true;
+        }
       }
     }
 
@@ -707,7 +951,7 @@ export function runBacktest(
 
         if (exitAny.length > 0) {
           for (const r of exitAny) {
-            if (evaluateRule(r, barIdx, sd.bars, sd.closes, sd.ind, sd.cache, openPos)) {
+            if (evaluateRule(r, barIdx, sd.bars, sd.closes, sd.ind, sd.cache, openPos, marketCtx, sd.rsSeries)) {
               shouldExit = true;
               exitReason = describeRule(r);
               break;
@@ -716,7 +960,7 @@ export function runBacktest(
         }
         if (!shouldExit && exitAll.length > 0) {
           shouldExit = exitAll.every((r) =>
-            evaluateRule(r, barIdx, sd.bars, sd.closes, sd.ind, sd.cache, openPos)
+            evaluateRule(r, barIdx, sd.bars, sd.closes, sd.ind, sd.cache, openPos, marketCtx, sd.rsSeries)
           );
           if (shouldExit) exitReason = 'Composite Exit';
         }
@@ -730,10 +974,10 @@ export function runBacktest(
 
         const allOk =
           entryAll.length === 0 ||
-          entryAll.every((r) => evaluateRule(r, barIdx, sd.bars, sd.closes, sd.ind, sd.cache));
+          entryAll.every((r) => evaluateRule(r, barIdx, sd.bars, sd.closes, sd.ind, sd.cache, undefined, marketCtx, sd.rsSeries));
         const anyOk =
           entryAny.length === 0 ||
-          entryAny.some((r) => evaluateRule(r, barIdx, sd.bars, sd.closes, sd.ind, sd.cache));
+          entryAny.some((r) => evaluateRule(r, barIdx, sd.bars, sd.closes, sd.ind, sd.cache, undefined, marketCtx, sd.rsSeries));
 
         if (allOk && anyOk) {
           const direction = spec.direction === 'short' ? 'short' : 'long';
@@ -745,38 +989,47 @@ export function runBacktest(
     // 5. Mark-to-market daily portfolio snapshot
     let positionValue = 0;
     let unrealizedPnl = 0;
+    let openPositionsEquity = 0;
     for (const [sym, pos] of openPositions.entries()) {
       const sd = symData.get(sym);
-      if (!sd) continue;
-      const barIdx = sd.byDate.get(date);
-      const markPrice = barIdx !== undefined ? sd.bars[barIdx].close : pos.entryPrice;
+      const barIdx = sd?.byDate.get(date);
+      const markPrice = barIdx !== undefined ? sd!.bars[barIdx].close : pos.lastKnownPrice;
+      if (barIdx !== undefined) {
+        pos.lastKnownPrice = markPrice;
+      }
       const pnl =
         pos.direction === 'long'
           ? (markPrice - pos.entryPrice) * pos.shares
           : (pos.entryPrice - markPrice) * pos.shares;
       positionValue += Math.abs(markPrice * pos.shares);
       unrealizedPnl += pnl;
+      openPositionsEquity +=
+        pos.direction === 'long'
+          ? markPrice * pos.shares
+          : pos.entryPrice * pos.shares + (pos.entryPrice - markPrice) * pos.shares;
     }
 
-    const equity = cash + Array.from(openPositions.values()).reduce((sum, pos) => {
-      const sd = symData.get(pos.symbol);
-      const barIdx = sd?.byDate.get(date);
-      const mark = barIdx !== undefined ? sd!.bars[barIdx].close : pos.entryPrice;
-      return (
-        sum +
-        (pos.direction === 'long'
-          ? mark * pos.shares
-          : pos.entryPrice * pos.shares + (pos.entryPrice - mark) * pos.shares)
-      );
-    }, 0);
+    const equity = cash + openPositionsEquity;
 
     if (equity > peakEquity) peakEquity = equity;
     const drawdownPct = peakEquity > 0 ? ((peakEquity - equity) / peakEquity) * 100 : 0;
     const exposurePct = equity > 0 ? (positionValue / equity) * 100 : 0;
     if (openPositions.size > 0) exposedDays++;
 
-    const benchIdx = symData.get(benchSym)?.byDate.get(date);
-    const benchPrice = benchIdx !== undefined ? symData.get(benchSym)!.bars[benchIdx].close : benchStartPrice;
+    let benchPrice = lastBenchPrice;
+    if (useMarketBench && marketCtx) {
+      const mIdx = marketCtx.byDate.get(date);
+      if (mIdx !== undefined) {
+        benchPrice = marketCtx.bars[mIdx].close;
+        lastBenchPrice = benchPrice;
+      }
+    } else {
+      const benchIdx = symData.get(benchSym)?.byDate.get(date);
+      if (benchIdx !== undefined) {
+        benchPrice = symData.get(benchSym)!.bars[benchIdx].close;
+        lastBenchPrice = benchPrice;
+      }
+    }
     const benchmarkEquity = config.initialCapital * (benchPrice / Math.max(0.01, benchStartPrice));
 
     equityCurve.push({
@@ -959,7 +1212,7 @@ function computePortfolioEquity(
   for (const pos of openPositions.values()) {
     const sd = symData.get(pos.symbol);
     const barIdx = sd?.byDate.get(date);
-    const mark = barIdx !== undefined ? sd!.bars[barIdx].open : pos.entryPrice;
+    const mark = barIdx !== undefined ? sd!.bars[barIdx].open : pos.lastKnownPrice;
     eq +=
       pos.direction === 'long'
         ? mark * pos.shares
@@ -975,10 +1228,15 @@ function describeRule(rule: ConditionRule): string {
       : `Stoch K > ${rule.stoch_k_above}`;
   }
   if (rule.macd_histogram_turns_negative) return 'MACD Histogram Negative';
+  if (rule.close_below_ema !== undefined) return `Close < EMA ${rule.close_below_ema} (MA Surf)`;
+  if (rule.close_above_sma !== undefined) return `Close > SMA ${rule.close_above_sma}`;
+  if (rule.close_below_sma !== undefined) return `Close < SMA ${rule.close_below_sma}`;
+  if (rule.price_breaks_donchian_low !== undefined) return `Donchian ${rule.price_breaks_donchian_low}d Low Exit`;
   if (rule.time_stop_days !== undefined) return `Time Stop (${rule.time_stop_days}d)`;
   if (rule.trailing_stop_pct !== undefined) return `Trailing Stop (${rule.trailing_stop_pct}%)`;
   if (rule.take_profit_pct !== undefined) return `Take Profit (${rule.take_profit_pct}%)`;
-  if (rule.rsi_above !== undefined) return `RSI > ${rule.rsi_above}`;
+  if (rule.rsi_above !== undefined) return `RSI(14) > ${rule.rsi_above}`;
+  if (rule.rsi2_above !== undefined) return `RSI(2) > ${rule.rsi2_above}`;
   return 'Signal Exit';
 }
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ResponsiveContainer,
@@ -6,12 +6,15 @@ import {
   Area,
   LineChart,
   Line,
+  ComposedChart,
+  Bar,
   XAxis,
   YAxis,
   Tooltip,
   CartesianGrid,
+  ReferenceLine,
 } from 'recharts';
-import { Play, Download, FileText, AlertTriangle } from 'lucide-react';
+import { Play, Download, FileText, AlertTriangle, GitCompare, X, CandlestickChart } from 'lucide-react';
 import {
   apiFetch,
   downloadTextFile,
@@ -20,7 +23,7 @@ import {
   fmtSignedCurrency,
 } from '../lib/api';
 import { MultiSymbolSelector } from '../components/SymbolSelector';
-import type { BacktestResult, BreakdownBucket } from '../quant/types';
+import type { BacktestResult, BacktestTrade, BreakdownBucket } from '../quant/types';
 
 interface StrategyOption {
   id: number;
@@ -41,9 +44,51 @@ interface BacktestSummaryRow {
   metrics: { totalReturnPct: number; sharpeRatio: number; totalTrades: number };
 }
 
+interface TradeCandleRow {
+  timestamp: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  ema9: number | null;
+  ema21: number | null;
+}
+
+function TradeCandlestickShape(props: any) {
+  const { x, y, width, height, payload } = props;
+  if (!payload || typeof y !== 'number' || typeof height !== 'number') return null;
+  const { open, close, high, low } = payload;
+  const range = Math.max(0.0001, high - low);
+  const pxPerDollar = height / range;
+  const openY = y + (high - open) * pxPerDollar;
+  const closeY = y + (high - close) * pxPerDollar;
+  const bodyTop = Math.min(openY, closeY);
+  const bodyHeight = Math.max(1.5, Math.abs(closeY - openY));
+  const isUp = close >= open;
+  const color = isUp ? '#10B981' : '#EF4444';
+  const cx = x + width / 2;
+  const candleWidth = Math.max(3, Math.min(12, width * 0.72));
+
+  return (
+    <g>
+      <line x1={cx} y1={y} x2={cx} y2={y + height} stroke={color} strokeWidth={1.1} />
+      <rect
+        x={cx - candleWidth / 2}
+        y={bodyTop}
+        width={candleWidth}
+        height={bodyHeight}
+        fill={color}
+        stroke={color}
+        strokeWidth={0.5}
+      />
+    </g>
+  );
+}
+
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-export function BacktestPage() {
+export function BacktestPage({ initialRunId }: { initialRunId?: number | null }) {
   const qc = useQueryClient();
   const [strategyId, setStrategyId] = useState<number>(1);
   const [selectedSymbols, setSelectedSymbols] = useState<string[]>(['SOXL', 'QQQ']);
@@ -53,9 +98,28 @@ export function BacktestPage() {
   const [commission, setCommission] = useState(0.005);
   const [slippageBps, setSlippageBps] = useState(5);
   const [sameBarRule, setSameBarRule] = useState<'stop_first' | 'target_first'>('stop_first');
-  const [activeRunId, setActiveRunId] = useState<number | null>(null);
+  const [activeRunId, setActiveRunId] = useState<number | null>(initialRunId ?? null);
+  const [compareRunId, setCompareRunId] = useState<number | null>(null);
+  const [equityMode, setEquityMode] = useState<'dollar' | 'pct' | 'log'>('dollar');
+  const [inspectedTrade, setInspectedTrade] = useState<BacktestTrade | null>(null);
   const [breakdownTab, setBreakdownTab] = useState<'symbol' | 'year' | 'vol' | 'market'>('symbol');
   const [tradePage, setTradePage] = useState(0);
+
+  useEffect(() => {
+    if (initialRunId != null) {
+      setActiveRunId(initialRunId);
+      setTradePage(0);
+    }
+  }, [initialRunId]);
+
+  useEffect(() => {
+    if (!inspectedTrade) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setInspectedTrade(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [inspectedTrade]);
 
   const strategiesQuery = useQuery({
     queryKey: ['strategies'],
@@ -82,6 +146,32 @@ export function BacktestPage() {
         result: BacktestResult;
       }>(`/api/backtests/${activeRunId}`),
     enabled: activeRunId !== null,
+  });
+
+  const compareRunQuery = useQuery({
+    queryKey: ['backtest-detail', compareRunId],
+    queryFn: () =>
+      apiFetch<{
+        id: number;
+        strategyName: string;
+        versionNumber: number;
+        symbols: string[];
+        startDate: string;
+        endDate: string;
+        sameBarResolution: string;
+        reproducibilityHash: string;
+        result: BacktestResult;
+      }>(`/api/backtests/${compareRunId}`),
+    enabled: compareRunId !== null && compareRunId !== activeRunId,
+  });
+
+  const tradeCandlesQuery = useQuery({
+    queryKey: ['trade-candles', inspectedTrade?.symbol],
+    queryFn: () =>
+      apiFetch<{ candles: TradeCandleRow[] }>(
+        `/api/data/candles?symbol=${encodeURIComponent(inspectedTrade!.symbol)}&timeframe=1d&adjustment=forward&limit=2500`
+      ),
+    enabled: inspectedTrade !== null,
   });
 
   useEffect(() => {
@@ -210,6 +300,74 @@ ${result.trades
   const pagedTrades = (result?.trades ?? []).slice(tradePage * pageSize, (tradePage + 1) * pageSize);
   const totalPages = Math.max(1, Math.ceil((result?.trades?.length ?? 0) / pageSize));
 
+  const equityChartData = useMemo(() => {
+    const curve = result?.equityCurve ?? [];
+    if (curve.length === 0) return [];
+    const baseEq = Math.max(1, curve[0].equity);
+    const baseBench = Math.max(1, curve[0].benchmarkEquity);
+    return curve.map((pt) => ({
+      ...pt,
+      equitySafe: Math.max(1, pt.equity),
+      benchmarkSafe: Math.max(1, pt.benchmarkEquity),
+      equityPct: Number((((pt.equity - baseEq) / baseEq) * 100).toFixed(2)),
+      benchmarkPct: Number((((pt.benchmarkEquity - baseBench) / baseBench) * 100).toFixed(2)),
+    }));
+  }, [result?.equityCurve]);
+
+  const compareDetail = compareRunQuery.data;
+  const compareResult = compareDetail?.result;
+  const compareOverlayData = useMemo(() => {
+    if (!result?.equityCurve?.length || !compareResult?.equityCurve?.length) return [];
+    const baseA = Math.max(1, result.equityCurve[0].equity);
+    const baseB = Math.max(1, compareResult.equityCurve[0].equity);
+    const mapB = new Map<string, number>();
+    for (const pt of compareResult.equityCurve) {
+      mapB.set(pt.date, Number((((pt.equity - baseB) / baseB) * 100).toFixed(2)));
+    }
+    return result.equityCurve.map((pt) => ({
+      date: pt.date,
+      runA: Number((((pt.equity - baseA) / baseA) * 100).toFixed(2)),
+      runB: mapB.get(pt.date) ?? null,
+    }));
+  }, [result?.equityCurve, compareResult?.equityCurve]);
+
+  const tradeReplay = useMemo(() => {
+    if (!inspectedTrade) return { data: [], domain: [0, 100] as [number, number], entryLabel: '', exitLabel: '' };
+    const all = tradeCandlesQuery.data?.candles ?? [];
+    if (all.length === 0) return { data: [], domain: [0, 100] as [number, number], entryLabel: '', exitLabel: '' };
+    const entryPrefix = inspectedTrade.entryDate.slice(0, 10);
+    const exitPrefix = inspectedTrade.exitDate.slice(0, 10);
+    let entryIdx = all.findIndex((c) => c.timestamp.slice(0, 10) >= entryPrefix);
+    if (entryIdx < 0) entryIdx = Math.max(0, all.length - 40);
+    let exitIdx = all.findIndex((c) => c.timestamp.slice(0, 10) >= exitPrefix);
+    if (exitIdx < 0) exitIdx = Math.min(all.length - 1, entryIdx + 12);
+
+    const startIdx = Math.max(0, entryIdx - 14);
+    const endIdx = Math.min(all.length - 1, exitIdx + 12);
+    const slice = all.slice(startIdx, endIdx + 1).map((c) => ({
+      ...c,
+      shortDate: c.timestamp.slice(2, 10),
+      candleRange: [c.low, c.high] as [number, number],
+    }));
+
+    let min = Math.min(inspectedTrade.stopPrice, inspectedTrade.entryPrice, inspectedTrade.exitPrice);
+    let max = Math.max(inspectedTrade.stopPrice, inspectedTrade.entryPrice, inspectedTrade.exitPrice);
+    for (const c of slice) {
+      if (c.low < min) min = c.low;
+      if (c.high > max) max = c.high;
+    }
+    const pad = (max - min) * 0.08 || 1;
+    const entryLabel = slice.find((c) => c.timestamp.slice(0, 10) >= entryPrefix)?.shortDate || '';
+    const exitLabel = slice.find((c) => c.timestamp.slice(0, 10) >= exitPrefix)?.shortDate || '';
+
+    return {
+      data: slice,
+      domain: [Number((min - pad).toFixed(2)), Number((max + pad).toFixed(2))] as [number, number],
+      entryLabel,
+      exitLabel,
+    };
+  }, [inspectedTrade, tradeCandlesQuery.data?.candles]);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
@@ -276,7 +434,7 @@ ${result.trades
             </select>
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <div>
               <label htmlFor="bt-start" className="block text-xs font-medium text-slate-400 mb-1.5">
                 Start Date
@@ -383,28 +541,142 @@ ${result.trades
         </div>
       </form>
 
-      {/* Saved Runs Switcher */}
+      {/* Saved Runs Switcher & Side-by-Side Comparison Selector */}
       {(runsQuery.data?.backtests ?? []).length > 1 && (
-        <div className="flex items-center gap-2 overflow-x-auto pb-1">
-          <span className="text-xs text-slate-500 whitespace-nowrap">Recent Runs:</span>
-          {(runsQuery.data?.backtests ?? []).slice(0, 6).map((r) => (
-            <button
-              key={r.id}
-              type="button"
-              onClick={() => {
-                setActiveRunId(r.id);
-                setTradePage(0);
-              }}
-              className={`h-8 px-3 rounded-md text-xs font-mono whitespace-nowrap cursor-pointer ${
-                activeRunId === r.id
-                  ? 'bg-slate-800 text-blue-300 border border-blue-500/40'
-                  : 'bg-[#111827] border border-slate-800 text-slate-400 hover:text-slate-200'
-              }`}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 overflow-x-auto pb-1">
+            <span className="text-xs text-slate-500 whitespace-nowrap">Recent Runs:</span>
+            {(runsQuery.data?.backtests ?? []).slice(0, 6).map((r) => (
+              <button
+                key={r.id}
+                type="button"
+                onClick={() => {
+                  setActiveRunId(r.id);
+                  if (compareRunId === r.id) setCompareRunId(null);
+                  setTradePage(0);
+                }}
+                className={`h-8 px-3 rounded-md text-xs font-mono whitespace-nowrap cursor-pointer ${
+                  activeRunId === r.id
+                    ? 'bg-slate-800 text-blue-300 border border-blue-500/40'
+                    : 'bg-[#111827] border border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                #{r.id} {r.strategy_name.slice(0, 20)} ({fmtPct(r.metrics.totalReturnPct, 1, true)})
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
+            <GitCompare className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+            <label htmlFor="bt-compare" className="text-xs text-slate-400 whitespace-nowrap">
+              Compare with:
+            </label>
+            <select
+              id="bt-compare"
+              value={compareRunId ?? ''}
+              onChange={(e) => setCompareRunId(e.target.value ? Number(e.target.value) : null)}
+              className="flex-1 sm:flex-none h-10 sm:h-8 px-2.5 rounded-md bg-[#111827] border border-slate-700 text-xs font-mono text-slate-200 min-w-0"
             >
-              #{r.id} {r.strategy_name.slice(0, 20)} ({fmtPct(r.metrics.totalReturnPct, 1, true)})
-            </button>
-          ))}
+              <option value="">None</option>
+              {(runsQuery.data?.backtests ?? [])
+                .filter((r) => r.id !== activeRunId)
+                .slice(0, 10)
+                .map((r) => (
+                  <option key={r.id} value={r.id}>
+                    #{r.id} {r.strategy_name.slice(0, 22)} ({fmtPct(r.metrics.totalReturnPct, 1, true)})
+                  </option>
+                ))}
+            </select>
+          </div>
         </div>
+      )}
+
+      {/* Side-by-Side Comparison Overlay & Delta Table */}
+      {detail && result && m && compareDetail && compareResult && (
+        <section className="p-5 rounded-xl bg-[#111827] border border-blue-800/50 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100">
+                Side-by-Side Comparison: Run #{detail.id} ({detail.strategyName}) vs Run #{compareDetail.id} ({compareDetail.strategyName})
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Normalized cumulative return (%) overlay and metric deltas (Run #{detail.id} minus Run #{compareDetail.id})
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCompareRunId(null)}
+              className="h-8 px-2.5 rounded-md border border-slate-700 text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
+            >
+              Clear Compare
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+            <div className="xl:col-span-7 h-[220px]">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={compareOverlayData} margin={{ top: 5, right: 12, left: 0, bottom: 0 }}>
+                  <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" vertical={false} />
+                  <XAxis dataKey="date" tick={{ fill: '#64748B', fontSize: 10 }} minTickGap={40} />
+                  <YAxis
+                    orientation="right"
+                    tick={{ fill: '#94A3B8', fontSize: 10 }}
+                    tickFormatter={(v) => `${v}%`}
+                    width={52}
+                  />
+                  <ReferenceLine y={0} stroke="#334155" />
+                  <Tooltip
+                    contentStyle={{ backgroundColor: '#0E1422', border: '1px solid #334155', fontSize: '12px' }}
+                    formatter={(v: any, name?: any) => [
+                      v != null ? `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(2)}%` : '—',
+                      String(name ?? ''),
+                    ]}
+                  />
+                  <Line type="monotone" dataKey="runA" name={`Run #${detail.id}`} stroke="#10B981" strokeWidth={2} dot={false} isAnimationActive={false} />
+                  <Line type="monotone" dataKey="runB" name={`Run #${compareDetail.id}`} stroke="#38BDF8" strokeWidth={1.8} strokeDasharray="4 3" dot={false} isAnimationActive={false} />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div className="xl:col-span-5 overflow-x-auto">
+              <table className="w-full text-left text-xs font-mono tabular-nums">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400">
+                    <th className="py-1.5 font-sans font-medium">Metric</th>
+                    <th className="py-1.5 text-right text-emerald-400">#{detail.id}</th>
+                    <th className="py-1.5 text-right text-sky-400">#{compareDetail.id}</th>
+                    <th className="py-1.5 text-right">Delta</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {[
+                    { label: 'Total Return', a: m.totalReturnPct, b: compareResult.metrics.totalReturnPct, fmt: (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(1)}%`, higherBetter: true },
+                    { label: 'CAGR', a: m.cagrPct, b: compareResult.metrics.cagrPct, fmt: (v: number) => `${v.toFixed(1)}%`, higherBetter: true },
+                    { label: 'Sharpe Ratio', a: m.sharpeRatio, b: compareResult.metrics.sharpeRatio, fmt: (v: number) => v.toFixed(2), higherBetter: true },
+                    { label: 'Max Drawdown', a: m.maxDrawdownPct, b: compareResult.metrics.maxDrawdownPct, fmt: (v: number) => `-${v.toFixed(1)}%`, higherBetter: false },
+                    { label: 'Win Rate', a: m.winRatePct, b: compareResult.metrics.winRatePct, fmt: (v: number) => `${v.toFixed(1)}%`, higherBetter: true },
+                    { label: 'Profit Factor', a: m.profitFactor, b: compareResult.metrics.profitFactor, fmt: (v: number) => v.toFixed(2), higherBetter: true },
+                    { label: 'Trades', a: m.totalTrades, b: compareResult.metrics.totalTrades, fmt: (v: number) => `${Math.round(v)}`, higherBetter: true },
+                  ].map((row) => {
+                    const diff = row.a - row.b;
+                    const good = row.higherBetter ? diff >= 0 : diff <= 0;
+                    return (
+                      <tr key={row.label}>
+                        <td className="py-1.5 font-sans text-slate-300">{row.label}</td>
+                        <td className="py-1.5 text-right text-slate-100">{row.fmt(row.a)}</td>
+                        <td className="py-1.5 text-right text-slate-300">{row.fmt(row.b)}</td>
+                        <td className={`py-1.5 text-right ${diff === 0 ? 'text-slate-500' : good ? 'text-emerald-400' : 'text-red-400'}`}>
+                          {diff > 0 ? '+' : ''}
+                          {row.label === 'Trades' ? Math.round(diff) : diff.toFixed(2)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
       )}
 
       {result && m && (
@@ -484,24 +756,75 @@ ${result.trades
           <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
             <div className="xl:col-span-8 p-5 rounded-xl bg-[#111827] border border-slate-800 space-y-5">
               <div>
-                <h2 className="text-sm font-semibold text-slate-100">Portfolio Equity Curve vs Benchmark</h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold text-slate-100">Portfolio Equity Curve vs Benchmark</h2>
+                  <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#0B0F17] border border-slate-800 text-[11px]">
+                    {(
+                      [
+                        ['dollar', 'Dollar ($)'],
+                        ['pct', 'Cumulative %'],
+                        ['log', 'Log Scale'],
+                      ] as const
+                    ).map(([mode, label]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => setEquityMode(mode)}
+                        className={`px-2.5 py-1 rounded font-medium cursor-pointer transition-colors ${
+                          equityMode === mode ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <div className="mt-3 h-[260px] w-full" data-testid="equity-curve-chart">
                   <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={result.equityCurve} margin={{ top: 5, right: 12, left: 0, bottom: 0 }}>
+                    <LineChart data={equityChartData} margin={{ top: 5, right: 12, left: 0, bottom: 0 }}>
                       <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" vertical={false} />
                       <XAxis dataKey="date" tick={{ fill: '#64748B', fontSize: 11 }} minTickGap={40} />
                       <YAxis
                         orientation="right"
+                        scale={equityMode === 'log' ? 'log' : 'auto'}
+                        domain={equityMode === 'log' ? ['auto', 'auto'] : ['auto', 'auto']}
                         tick={{ fill: '#94A3B8', fontSize: 11 }}
-                        tickFormatter={(v) => `$${(v / 1000).toFixed(0)}k`}
-                        width={54}
+                        tickFormatter={(v) =>
+                          equityMode === 'pct'
+                            ? `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(0)}%`
+                            : `$${(Number(v) / 1000).toFixed(0)}k`
+                        }
+                        width={58}
                       />
+                      {equityMode === 'pct' && <ReferenceLine y={0} stroke="#334155" />}
                       <Tooltip
                         contentStyle={{ backgroundColor: '#0E1422', border: '1px solid #334155', fontSize: '12px' }}
-                        formatter={(v: any, name?: any) => [fmtCurrency(Number(v)), String(name ?? '')]}
+                        formatter={(v: any, name?: any) => [
+                          equityMode === 'pct'
+                            ? `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(2)}%`
+                            : fmtCurrency(Number(v)),
+                          String(name ?? ''),
+                        ]}
                       />
-                      <Line type="monotone" dataKey="equity" name="Strategy Equity" stroke="#10B981" strokeWidth={2} dot={false} isAnimationActive={false} />
-                      <Line type="monotone" dataKey="benchmarkEquity" name="Buy & Hold Benchmark" stroke="#64748B" strokeWidth={1.3} strokeDasharray="4 4" dot={false} isAnimationActive={false} />
+                      <Line
+                        type="monotone"
+                        dataKey={equityMode === 'pct' ? 'equityPct' : 'equitySafe'}
+                        name="Strategy Equity"
+                        stroke="#10B981"
+                        strokeWidth={2}
+                        dot={false}
+                        isAnimationActive={false}
+                      />
+                      <Line
+                        type="monotone"
+                        dataKey={equityMode === 'pct' ? 'benchmarkPct' : 'benchmarkSafe'}
+                        name="Buy & Hold Benchmark"
+                        stroke="#64748B"
+                        strokeWidth={1.3}
+                        strokeDasharray="4 4"
+                        dot={false}
+                        isAnimationActive={false}
+                      />
                     </LineChart>
                   </ResponsiveContainer>
                 </div>
@@ -641,7 +964,7 @@ ${result.trades
                   Individual Trade Ledger ({result.trades.length} trades)
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Signals generated at bar close and executed at next bar open
+                  Signals generated at bar close and executed at next bar open · Click any trade row to inspect entry, stop, and exit on candlestick chart
                 </p>
               </div>
               <div className="flex items-center gap-2 text-xs font-mono">
@@ -667,7 +990,41 @@ ${result.trades
               </div>
             </div>
 
-            <div className="overflow-x-auto">
+            {/* Mobile Trade Ledger Cards (tap to inspect candlestick replay) */}
+            <div className="md:hidden divide-y divide-slate-800/70">
+              {pagedTrades.map((t) => (
+                <button
+                  key={`m-tr-${t.id}`}
+                  type="button"
+                  onClick={() => setInspectedTrade(t)}
+                  className="w-full text-left px-4 py-3.5 hover:bg-blue-950/30 transition-colors cursor-pointer space-y-1.5 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-mono font-semibold text-blue-300">
+                      <CandlestickChart className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                      <span>#{t.id} {t.symbol}</span>
+                      <span className="text-[11px] text-slate-400 font-normal">· {t.shares} sh</span>
+                    </span>
+                    <span
+                      className={`font-mono tabular-nums font-semibold ${
+                        t.netPnl >= 0 ? 'text-emerald-400' : 'text-red-400'
+                      }`}
+                    >
+                      {fmtSignedCurrency(t.netPnl)} ({fmtPct(t.returnPct, 1, true)})
+                    </span>
+                  </div>
+                  <p className="font-mono tabular-nums text-[11px] text-slate-300">
+                    {t.entryDate} (${t.entryPrice.toFixed(2)}) → {t.exitDate} (${t.exitPrice.toFixed(2)})
+                  </p>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                    <span className="truncate">{t.exitReason}</span>
+                    <span className="font-mono tabular-nums text-slate-200 shrink-0">{t.rMultiple.toFixed(2)}R</span>
+                  </div>
+                </button>
+              ))}
+            </div>
+
+            <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-800 text-slate-400">
@@ -684,9 +1041,19 @@ ${result.trades
                 </thead>
                 <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums">
                   {pagedTrades.map((t) => (
-                    <tr key={t.id} className="hover:bg-slate-800/30">
+                    <tr
+                      key={t.id}
+                      onClick={() => setInspectedTrade(t)}
+                      className="hover:bg-blue-950/30 cursor-pointer transition-colors"
+                      title="Click to inspect trade on candlestick chart"
+                    >
                       <td className="py-2.5 px-4 text-slate-500">{t.id}</td>
-                      <td className="py-2.5 px-3 font-semibold text-slate-100">{t.symbol}</td>
+                      <td className="py-2.5 px-3 font-semibold text-blue-300">
+                        <span className="inline-flex items-center gap-1.5">
+                          <CandlestickChart className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
+                          <span>{t.symbol}</span>
+                        </span>
+                      </td>
                       <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
                         {t.entryDate} · ${t.entryPrice.toFixed(2)}
                       </td>
@@ -713,6 +1080,148 @@ ${result.trades
             </div>
           </section>
         </>
+      )}
+
+      {/* Click-a-Trade Candlestick Replay Modal */}
+      {inspectedTrade && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+            onClick={() => setInspectedTrade(null)}
+            aria-hidden="true"
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Trade #${inspectedTrade.id} ${inspectedTrade.symbol} chart replay`}
+            className="relative w-full max-w-4xl rounded-xl bg-[#0E1422] border border-slate-700 shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between gap-4">
+              <div>
+                <h2 className="text-base font-semibold text-slate-100">
+                  Trade #{inspectedTrade.id} · {inspectedTrade.symbol}{' '}
+                  <span className="text-xs font-mono uppercase text-slate-400">
+                    ({inspectedTrade.direction} · {inspectedTrade.shares} sh)
+                  </span>
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5 font-mono">
+                  Signal {inspectedTrade.signalDate} → Entry {inspectedTrade.entryDate} (${inspectedTrade.entryPrice.toFixed(2)}) → Exit {inspectedTrade.exitDate} (${inspectedTrade.exitPrice.toFixed(2)})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectedTrade(null)}
+                aria-label="Close trade replay modal"
+                className="w-9 h-9 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs font-mono tabular-nums">
+                <div className="p-3 rounded-lg bg-[#111827] border border-slate-800">
+                  <p className="text-[11px] font-sans text-slate-400">Net P&L</p>
+                  <p className={`mt-1 text-sm font-semibold ${inspectedTrade.netPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                    {fmtSignedCurrency(inspectedTrade.netPnl)} ({fmtPct(inspectedTrade.returnPct, 2, true)})
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg bg-[#111827] border border-slate-800">
+                  <p className="text-[11px] font-sans text-slate-400">R-Multiple</p>
+                  <p className="mt-1 text-sm font-semibold text-slate-100">{inspectedTrade.rMultiple.toFixed(2)}R</p>
+                </div>
+                <div className="p-3 rounded-lg bg-[#111827] border border-slate-800">
+                  <p className="text-[11px] font-sans text-slate-400">Initial Stop</p>
+                  <p className="mt-1 text-sm font-semibold text-red-400">{fmtCurrency(inspectedTrade.stopPrice)}</p>
+                </div>
+                <div className="p-3 rounded-lg bg-[#111827] border border-slate-800">
+                  <p className="text-[11px] font-sans text-slate-400">Holding Period</p>
+                  <p className="mt-1 text-sm font-semibold text-slate-100">{inspectedTrade.holdingBars} bars</p>
+                </div>
+                <div className="p-3 rounded-lg bg-[#111827] border border-slate-800">
+                  <p className="text-[11px] font-sans text-slate-400">Exit Reason</p>
+                  <p className="mt-1 text-xs font-sans text-slate-200 truncate" title={inspectedTrade.exitReason}>
+                    {inspectedTrade.exitReason}
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-4 rounded-xl bg-[#111827] border border-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3 text-xs">
+                  <span className="font-medium text-slate-200">Candlestick Execution Window (1D Forward-Adjusted)</span>
+                  <div className="flex items-center gap-4 text-[11px] font-mono">
+                    <span className="text-emerald-400">--- Entry ${inspectedTrade.entryPrice.toFixed(2)}</span>
+                    <span className="text-red-400">--- Stop ${inspectedTrade.stopPrice.toFixed(2)}</span>
+                    <span className="text-sky-400">--- Exit ${inspectedTrade.exitPrice.toFixed(2)}</span>
+                  </div>
+                </div>
+
+                {tradeCandlesQuery.isLoading ? (
+                  <div className="h-[290px] flex items-center justify-center text-xs text-slate-400">
+                    Loading {inspectedTrade.symbol} candlesticks...
+                  </div>
+                ) : tradeReplay.data.length === 0 ? (
+                  <div className="h-[290px] flex items-center justify-center text-xs text-slate-400">
+                    No cached bars found for {inspectedTrade.symbol} in this date range.
+                  </div>
+                ) : (
+                  <div className="h-[290px] w-full" data-testid="trade-replay-chart">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <ComposedChart data={tradeReplay.data} margin={{ top: 10, right: 16, left: 0, bottom: 0 }}>
+                        <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" vertical={false} />
+                        <XAxis dataKey="shortDate" tick={{ fill: '#64748B', fontSize: 10 }} minTickGap={22} />
+                        <YAxis
+                          domain={tradeReplay.domain}
+                          orientation="right"
+                          tick={{ fill: '#94A3B8', fontSize: 10 }}
+                          tickFormatter={(v) => `$${v}`}
+                          width={58}
+                        />
+                        <Tooltip
+                          contentStyle={{ backgroundColor: '#0E1422', border: '1px solid #334155', fontSize: '11px', color: '#E2E8F0' }}
+                          itemStyle={{ color: '#E2E8F0' }}
+                          labelStyle={{ color: '#94A3B8', marginBottom: '4px' }}
+                          formatter={(value: any, name?: any) => {
+                            const labelName = String(name ?? '');
+                            if (labelName === 'candleRange' && Array.isArray(value)) {
+                              return [`L $${value[0]} – H $${value[1]}`, 'Range'];
+                            }
+                            return [typeof value === 'number' ? `$${value.toFixed(2)}` : value, labelName];
+                          }}
+                          labelFormatter={(label, items) => {
+                            const p = items?.[0]?.payload;
+                            return p ? `${p.timestamp} · O ${p.open} H ${p.high} L ${p.low} C ${p.close}` : String(label);
+                          }}
+                        />
+                        <Bar dataKey="candleRange" shape={<TradeCandlestickShape />} isAnimationActive={false} />
+                        <Line type="monotone" dataKey="ema9" name="EMA 9" stroke="#38BDF8" strokeOpacity={0.75} dot={false} strokeWidth={1.2} isAnimationActive={false} />
+                        <Line type="monotone" dataKey="ema21" name="EMA 21" stroke="#F59E0B" strokeOpacity={0.75} dot={false} strokeWidth={1.2} isAnimationActive={false} />
+                        <ReferenceLine y={inspectedTrade.entryPrice} stroke="#10B981" strokeDasharray="4 4" strokeWidth={1.4} />
+                        <ReferenceLine y={inspectedTrade.stopPrice} stroke="#EF4444" strokeDasharray="3 3" strokeWidth={1.4} />
+                        <ReferenceLine y={inspectedTrade.exitPrice} stroke="#38BDF8" strokeDasharray="4 4" strokeWidth={1.4} />
+                        {tradeReplay.entryLabel && (
+                          <ReferenceLine x={tradeReplay.entryLabel} stroke="#10B981" strokeOpacity={0.45} strokeWidth={2} />
+                        )}
+                        {tradeReplay.exitLabel && (
+                          <ReferenceLine x={tradeReplay.exitLabel} stroke="#38BDF8" strokeOpacity={0.45} strokeWidth={2} />
+                        )}
+                      </ComposedChart>
+                    </ResponsiveContainer>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 font-mono">
+                <span>
+                  Regimes: {inspectedTrade.marketRegime} · {inspectedTrade.volatilityRegime} Vol
+                </span>
+                <span>
+                  Gross {fmtSignedCurrency(inspectedTrade.grossPnl)} · Fees ${inspectedTrade.commission.toFixed(2)} · Slip ${inspectedTrade.slippageCost.toFixed(2)}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -1,16 +1,37 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { AppShell, type PageId } from './components/AppShell';
-import { AIAssistantDrawer, AIAssistantPanel } from './components/AIAssistantDrawer';
+import { AppShell, NAV_ITEMS, type PageId } from './components/AppShell';
+import { AIAssistantDrawer, AIAssistantPanel, type AIWorkspaceContext } from './components/AIAssistantDrawer';
+import { CommandPalette } from './components/CommandPalette';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { HelpDrawer, GuidedTourOverlay } from './components/HelpCenter';
+import { GUIDED_TOUR_STEPS } from './lib/helpContent';
 import { DashboardPage } from './pages/DashboardPage';
-import { MarketDataPage } from './pages/MarketDataPage';
-import { StrategyLibraryPage } from './pages/StrategyLibraryPage';
-import { BacktestPage } from './pages/BacktestPage';
-import { OptimizationPage } from './pages/OptimizationPage';
-import { ValidationPage } from './pages/ValidationPage';
-import { RiskSimulatorPage } from './pages/RiskSimulatorPage';
-import { TradeJournalPage } from './pages/TradeJournalPage';
-import { SettingsPage } from './pages/SettingsPage';
+
+const ScannerPage = lazy(() => import('./pages/ScannerPage').then((m) => ({ default: m.ScannerPage })));
+const MarketDataPage = lazy(() => import('./pages/MarketDataPage').then((m) => ({ default: m.MarketDataPage })));
+const StrategyLibraryPage = lazy(() => import('./pages/StrategyLibraryPage').then((m) => ({ default: m.StrategyLibraryPage })));
+const BacktestPage = lazy(() => import('./pages/BacktestPage').then((m) => ({ default: m.BacktestPage })));
+const PortfolioPage = lazy(() => import('./pages/PortfolioPage').then((m) => ({ default: m.PortfolioPage })));
+const OptimizationPage = lazy(() => import('./pages/OptimizationPage').then((m) => ({ default: m.OptimizationPage })));
+const ValidationPage = lazy(() => import('./pages/ValidationPage').then((m) => ({ default: m.ValidationPage })));
+const RiskSimulatorPage = lazy(() => import('./pages/RiskSimulatorPage').then((m) => ({ default: m.RiskSimulatorPage })));
+const TradeJournalPage = lazy(() => import('./pages/TradeJournalPage').then((m) => ({ default: m.TradeJournalPage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+
+function WorkspaceSkeleton() {
+  return (
+    <div className="space-y-6 animate-pulse" aria-busy="true" aria-label="Loading workspace">
+      <div className="h-8 w-56 rounded bg-slate-800/70" />
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {[1, 2, 3, 4].map((i) => (
+          <div key={i} className="h-24 rounded-xl bg-[#111827] border border-slate-800" />
+        ))}
+      </div>
+      <div className="h-64 rounded-xl bg-[#111827] border border-slate-800" />
+    </div>
+  );
+}
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -24,51 +45,179 @@ const queryClient = new QueryClient({
 function MainApp() {
   const [activePage, setActivePage] = useState<PageId>('dashboard');
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [helpDrawerOpen, setHelpDrawerOpen] = useState(false);
+  const [tourStepIndex, setTourStepIndex] = useState<number | null>(null);
+
+  // Cross-workspace deep-link state
+  const [selectedSymbol, setSelectedSymbol] = useState<string>('SOXL');
+  const [selectedStrategyId, setSelectedStrategyId] = useState<number | null>(null);
+  const [selectedBacktestId, setSelectedBacktestId] = useState<number | null>(null);
+  const [scannerTab, setScannerTab] = useState<'scanner' | 'blotter' | 'correlation'>('scanner');
+
+  const goToTourStep = (nextIdx: number) => {
+    const clamped = Math.max(0, Math.min(GUIDED_TOUR_STEPS.length - 1, nextIdx));
+    const step = GUIDED_TOUR_STEPS[clamped];
+    if (step.page === 'scanner') setScannerTab('scanner');
+    setActivePage(step.page);
+    setTourStepIndex(clamped);
+  };
+
+  // Global Ctrl+K / Cmd+K and ? Help shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+        return;
+      }
+      if (e.key === 'Escape' && helpDrawerOpen) {
+        setHelpDrawerOpen(false);
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (!isTyping && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === '?') {
+        e.preventDefault();
+        setHelpDrawerOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [helpDrawerOpen]);
+
+  const openSymbolChart = (symbol: string) => {
+    setSelectedSymbol(symbol.toUpperCase());
+    setActivePage('market-data');
+  };
+
+  const openStrategyDetail = (strategyId: number) => {
+    setSelectedStrategyId(strategyId);
+    setActivePage('strategies');
+  };
+
+  const openBacktestRun = (runId: number) => {
+    setSelectedBacktestId(runId);
+    setActivePage('backtest');
+  };
+
+  const openPaperBlotter = () => {
+    setScannerTab('blotter');
+    setActivePage('scanner');
+  };
+
+  const activeNav = NAV_ITEMS.find((n) => n.id === activePage) || NAV_ITEMS[0];
+  const aiContext: AIWorkspaceContext = {
+    pageLabel: activeNav.label,
+    symbol: activePage === 'market-data' ? selectedSymbol : undefined,
+    strategyId: activePage === 'strategies' ? selectedStrategyId : undefined,
+    backtestId: activePage === 'backtest' ? selectedBacktestId : undefined,
+  };
 
   return (
     <>
       <AppShell
         activePage={activePage}
-        onNavigate={setActivePage}
+        onNavigate={(p) => {
+          if (p === 'scanner') setScannerTab('scanner');
+          setActivePage(p);
+        }}
         onOpenAiDrawer={() => setAiDrawerOpen(true)}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        onOpenHelp={() => setHelpDrawerOpen(true)}
+        onStartTour={() => goToTourStep(0)}
       >
-        {activePage === 'dashboard' && (
-          <DashboardPage
-            onNavigate={setActivePage}
-            onOpenAiDrawer={() => setAiDrawerOpen(true)}
-          />
-        )}
-        {activePage === 'market-data' && <MarketDataPage />}
-        {activePage === 'strategies' && (
-          <StrategyLibraryPage
-            onNavigate={setActivePage}
-            onOpenAiDrawer={() => setAiDrawerOpen(true)}
-          />
-        )}
-        {activePage === 'backtest' && <BacktestPage />}
-        {activePage === 'optimization' && <OptimizationPage />}
-        {activePage === 'validation' && <ValidationPage />}
-        {activePage === 'risk' && <RiskSimulatorPage />}
-        {activePage === 'journal' && <TradeJournalPage />}
-        {activePage === 'ai' && (
-          <div className="space-y-4">
-            <div>
-              <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-50">
-                AI Strategy Assistant
-              </h1>
-              <p className="mt-1 text-sm text-slate-400">
-                Turn plain-English swing ideas into schema-valid YAML drafts, analyze backtests, and plan walk-forward experiments.
-              </p>
-            </div>
-            <AIAssistantPanel embedded />
-          </div>
-        )}
-        {activePage === 'settings' && <SettingsPage />}
+        <ErrorBoundary
+          resetKey={activePage}
+          onReturnDashboard={() => setActivePage('dashboard')}
+        >
+          <Suspense fallback={<WorkspaceSkeleton />}>
+            {activePage === 'dashboard' && (
+              <DashboardPage
+                onNavigate={setActivePage}
+                onOpenAiDrawer={() => setAiDrawerOpen(true)}
+                onOpenSymbol={openSymbolChart}
+                onOpenStrategy={openStrategyDetail}
+                onOpenBacktest={openBacktestRun}
+                onOpenBlotter={openPaperBlotter}
+              />
+            )}
+            {activePage === 'scanner' && (
+              <ScannerPage
+                initialTab={scannerTab}
+                onOpenSymbolChart={openSymbolChart}
+                onNavigateJournal={() => setActivePage('journal')}
+              />
+            )}
+            {activePage === 'market-data' && <MarketDataPage initialSymbol={selectedSymbol} />}
+            {activePage === 'strategies' && (
+              <StrategyLibraryPage
+                initialStrategyId={selectedStrategyId}
+                onNavigate={setActivePage}
+                onOpenAiDrawer={() => setAiDrawerOpen(true)}
+              />
+            )}
+            {activePage === 'backtest' && <BacktestPage initialRunId={selectedBacktestId} />}
+            {activePage === 'portfolio' && <PortfolioPage />}
+            {activePage === 'optimization' && <OptimizationPage />}
+            {activePage === 'validation' && <ValidationPage />}
+            {activePage === 'risk' && <RiskSimulatorPage onOpenBlotter={openPaperBlotter} />}
+            {activePage === 'journal' && <TradeJournalPage />}
+            {activePage === 'ai' && (
+              <div className="space-y-4">
+                <div>
+                  <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-50">
+                    AI Strategy Assistant
+                  </h1>
+                  <p className="mt-1 text-sm text-slate-400">
+                    Turn plain-English swing ideas into schema-valid YAML drafts, analyze backtests, and plan walk-forward experiments.
+                  </p>
+                </div>
+                <AIAssistantPanel embedded activeContext={aiContext} />
+              </div>
+            )}
+            {activePage === 'settings' && <SettingsPage />}
+          </Suspense>
+        </ErrorBoundary>
       </AppShell>
 
       <AIAssistantDrawer
         open={aiDrawerOpen}
         onClose={() => setAiDrawerOpen(false)}
+        activeContext={aiContext}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        onNavigate={setActivePage}
+        onSelectSymbol={openSymbolChart}
+        onSelectStrategy={openStrategyDetail}
+        onOpenHelp={() => setHelpDrawerOpen(true)}
+        onStartTour={() => goToTourStep(0)}
+      />
+
+      <HelpDrawer
+        open={helpDrawerOpen}
+        activePage={activePage}
+        onClose={() => setHelpDrawerOpen(false)}
+        onNavigate={(p) => {
+          if (p === 'scanner') setScannerTab('scanner');
+          setActivePage(p);
+        }}
+        onStartTour={(startIdx = 0) => goToTourStep(startIdx)}
+      />
+
+      <GuidedTourOverlay
+        stepIndex={tourStepIndex}
+        onChangeStep={goToTourStep}
+        onExit={() => setTourStepIndex(null)}
+        onOpenFullGuide={() => setHelpDrawerOpen(true)}
       />
     </>
   );

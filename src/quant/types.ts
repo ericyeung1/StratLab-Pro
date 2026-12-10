@@ -122,6 +122,7 @@ export interface StrategySpec {
   };
   costs: {
     commission_per_share: number;
+    commission_bps?: number;
     slippage_bps: number;
     borrow_fee_annual_pct?: number;
   };
@@ -147,11 +148,13 @@ export interface BacktestConfig {
   endDate: string;
   initialCapital: number;
   commissionPerShare: number;
+  commissionBps?: number;
   slippageBps: number;
   sameBarResolution: 'stop_first' | 'target_first';
   seed?: number;
   parameterOverrides?: Record<string, number>;
   benchmarkBars?: OHLCVBar[];
+  allowFractional?: boolean;
 }
 
 export interface BacktestTrade {
@@ -365,9 +368,10 @@ export interface RiskSimulationInput {
   riskPerTradePct: number;
   entryPrice: number;
   stopPrice: number;
-  instrumentType: 'cash_equity' | 'leveraged_etf';
-  leverageFactor: number; // 1 for cash, 2 or 3 for leveraged ETF
+  instrumentType: 'cash_equity' | 'leveraged_etf' | 'crypto_spot' | 'crypto_perp';
+  leverageFactor: number; // 1 for cash/spot, 2-5 for leveraged ETF or crypto perp
   maxPositionPctEquity: number;
+  allowFractional?: boolean;
   existingPositions: Array<{
     symbol: string;
     shares: number;

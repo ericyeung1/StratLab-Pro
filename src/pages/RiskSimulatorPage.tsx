@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, Plus, Trash2, Send, CheckCircle2, ArrowUpRight } from 'lucide-react';
-import { apiFetch, fmtCurrency, fmtPct } from '../lib/api';
+import { apiFetch, fmtCurrency, fmtPct, fmtPrice, fmtQty } from '../lib/api';
 import { SingleSymbolPicker, type TrackedSymbolItem } from '../components/SymbolSelector';
+import { isCryptoSymbol, roundPrice } from '../quant/cryptoUtils';
 import { simulatePortfolioRisk } from '../quant/optimizationAndValidation';
 
 interface PositionItem {
@@ -21,27 +22,35 @@ export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => voi
   const [riskPerTradePct, setRiskPerTradePct] = useState(1.0);
   const [entryPrice, setEntryPrice] = useState(55.5);
   const [stopPrice, setStopPrice] = useState(51.05);
-  const [instrumentType, setInstrumentType] = useState<'cash_equity' | 'leveraged_etf'>('leveraged_etf');
+  const [instrumentType, setInstrumentType] = useState<'cash_equity' | 'leveraged_etf' | 'crypto_spot' | 'crypto_perp'>('leveraged_etf');
   const [leverageFactor, setLeverageFactor] = useState(3);
   const [maxPositionPctEquity, setMaxPositionPctEquity] = useState(20);
   const [positions, setPositions] = useState<PositionItem[]>([]);
   const [loadedFromPaper, setLoadedFromPaper] = useState(false);
   const [stageNotice, setStageNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
+  const isCryptoMode = instrumentType === 'crypto_spot' || instrumentType === 'crypto_perp';
+
   const handleSelectSymbol = async (item: TrackedSymbolItem) => {
     setPlannedSymbol(item.symbol);
-    const isLev = item.leverage_factor > 1 || item.asset_class === 'Leveraged ETF';
-    setInstrumentType(isLev ? 'leveraged_etf' : 'cash_equity');
-    setLeverageFactor(isLev ? Math.max(2, item.leverage_factor) : 1);
+    const isCrypto = item.asset_class === 'Crypto' || isCryptoSymbol(item.symbol);
+    const isLev = !isCrypto && (item.leverage_factor > 1 || item.asset_class === 'Leveraged ETF');
+    if (isCrypto) {
+      setInstrumentType('crypto_spot');
+      setLeverageFactor(1);
+    } else {
+      setInstrumentType(isLev ? 'leveraged_etf' : 'cash_equity');
+      setLeverageFactor(isLev ? Math.max(2, item.leverage_factor) : 1);
+    }
     try {
       const res = await apiFetch<{ candles: Array<{ close: number }> }>(
         `/api/data/candles?symbol=${encodeURIComponent(item.symbol)}&timeframe=1d&adjustment=forward&limit=5`
       );
       const lastClose = res.candles?.[res.candles.length - 1]?.close;
       if (lastClose && lastClose > 0) {
-        setEntryPrice(Number(lastClose.toFixed(2)));
-        const stopPct = isLev ? 0.08 : 0.04;
-        setStopPrice(Number((lastClose * (1 - stopPct)).toFixed(2)));
+        setEntryPrice(roundPrice(lastClose));
+        const stopPct = isCrypto ? 0.08 : isLev ? 0.08 : 0.04;
+        setStopPrice(roundPrice(lastClose * (1 - stopPct)));
       }
     } catch {
       // Keep user's existing prices if fetch fails
@@ -70,11 +79,13 @@ export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => voi
         entryPrice,
         stopPrice,
         instrumentType,
-        leverageFactor: instrumentType === 'leveraged_etf' ? leverageFactor : 1,
+        leverageFactor:
+          instrumentType === 'leveraged_etf' || instrumentType === 'crypto_perp' ? leverageFactor : 1,
         maxPositionPctEquity,
+        allowFractional: isCryptoMode,
         existingPositions: positions,
       }),
-    [accountEquity, riskPerTradePct, entryPrice, stopPrice, instrumentType, leverageFactor, maxPositionPctEquity, positions]
+    [accountEquity, riskPerTradePct, entryPrice, stopPrice, instrumentType, leverageFactor, maxPositionPctEquity, isCryptoMode, positions]
   );
 
   const plannedDirection: 'long' | 'short' = entryPrice >= stopPrice ? 'long' : 'short';
@@ -82,7 +93,7 @@ export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => voi
     const dist = Math.abs(entryPrice - stopPrice);
     if (dist <= 0 || entryPrice <= 0) return null;
     const target = plannedDirection === 'long' ? entryPrice + dist * 2 : entryPrice - dist * 2;
-    return target > 0 ? Number(target.toFixed(2)) : null;
+    return target > 0 ? roundPrice(target) : null;
   }, [entryPrice, stopPrice, plannedDirection]);
 
   const stagePaperOrderMutation = useMutation({
@@ -93,17 +104,18 @@ export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => voi
           symbol: plannedSymbol.trim().toUpperCase(),
           direction: plannedDirection,
           strategy_name: `Risk Simulator Sized (${riskPerTradePct}% risk)`,
-          entry_price: Number(entryPrice.toFixed(2)),
-          shares: Math.max(1, Math.floor(sim.recommendedShares)),
-          stop_price: Number(stopPrice.toFixed(2)),
+          entry_price: roundPrice(entryPrice),
+          shares: isCryptoMode ? sim.recommendedShares : Math.max(1, Math.floor(sim.recommendedShares)),
+          stop_price: roundPrice(stopPrice),
           target_price: plannedTarget2R,
-          leverage_factor: instrumentType === 'leveraged_etf' ? leverageFactor : 1,
+          leverage_factor:
+            instrumentType === 'leveraged_etf' || instrumentType === 'crypto_perp' ? leverageFactor : 1,
         }),
       }),
     onSuccess: () => {
       setStageNotice({
         ok: true,
-        text: `Staged ${sim.recommendedShares.toLocaleString()} sh ${plannedSymbol} (${plannedDirection.toUpperCase()}) at ${fmtCurrency(entryPrice)} with stop ${fmtCurrency(stopPrice)} to Paper Blotter.`,
+        text: `Staged ${fmtQty(sim.recommendedShares, plannedSymbol)} ${isCryptoMode ? 'units' : 'sh'} ${plannedSymbol} (${plannedDirection.toUpperCase()}) at ${fmtPrice(entryPrice)} with stop ${fmtPrice(stopPrice)} to Paper Blotter.`,
       });
       qc.invalidateQueries({ queryKey: ['paper-orders'] });
       qc.invalidateQueries({ queryKey: ['dashboard'] });
@@ -160,11 +172,11 @@ export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => voi
                 setInstrumentType('cash_equity');
                 setLeverageFactor(1);
               }}
-              className={`flex-1 py-2 rounded text-xs font-medium cursor-pointer ${
+              className={`flex-1 py-2 px-1.5 rounded text-xs font-medium cursor-pointer ${
                 instrumentType === 'cash_equity' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              Cash Equity / 1x ETF
+              Equity / 1x ETF
             </button>
             <button
               type="button"
@@ -172,11 +184,23 @@ export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => voi
                 setInstrumentType('leveraged_etf');
                 if (leverageFactor < 2) setLeverageFactor(3);
               }}
-              className={`flex-1 py-2 rounded text-xs font-medium cursor-pointer ${
+              className={`flex-1 py-2 px-1.5 rounded text-xs font-medium cursor-pointer ${
                 instrumentType === 'leveraged_etf' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
-              Leveraged ETF (2x / 3x)
+              Leveraged ETF
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setInstrumentType('crypto_spot');
+                setLeverageFactor(1);
+              }}
+              className={`flex-1 py-2 px-1.5 rounded text-xs font-medium cursor-pointer ${
+                isCryptoMode ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Crypto Spot/Perp
             </button>
           </div>
 
@@ -217,8 +241,8 @@ export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => voi
               <input
                 id="risk-entry"
                 type="number"
-                min={0.01}
-                step={0.25}
+                min={0.0000001}
+                step="any"
                 value={entryPrice}
                 onChange={(e) => setEntryPrice(Number(e.target.value) || 0)}
                 className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-sm text-slate-100"
@@ -231,8 +255,8 @@ export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => voi
               <input
                 id="risk-stop"
                 type="number"
-                min={0.01}
-                step={0.25}
+                min={0.0000001}
+                step="any"
                 value={stopPrice}
                 onChange={(e) => setStopPrice(Number(e.target.value) || 0)}
                 className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-sm text-slate-100"
@@ -255,19 +279,37 @@ export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => voi
             </div>
             <div>
               <label htmlFor="risk-lev" className="block text-xs text-slate-400 mb-1">
-                ETF Leverage Multiplier
+                {isCryptoMode ? 'Spot / Perp Leverage' : 'ETF Leverage Multiplier'}
               </label>
-              <select
-                id="risk-lev"
-                disabled={instrumentType === 'cash_equity'}
-                value={instrumentType === 'cash_equity' ? 1 : leverageFactor}
-                onChange={(e) => setLeverageFactor(Number(e.target.value))}
-                className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-sm text-slate-100 disabled:opacity-50"
-              >
-                <option value={1}>1x (Unleveraged)</option>
-                <option value={2}>2x Leveraged ETF</option>
-                <option value={3}>3x Leveraged ETF (SOXL/SOXS)</option>
-              </select>
+              {isCryptoMode ? (
+                <select
+                  id="risk-lev"
+                  value={instrumentType === 'crypto_perp' ? leverageFactor : 1}
+                  onChange={(e) => {
+                    const lv = Number(e.target.value);
+                    setLeverageFactor(lv);
+                    setInstrumentType(lv > 1 ? 'crypto_perp' : 'crypto_spot');
+                  }}
+                  className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-sm text-slate-100"
+                >
+                  <option value={1}>1x Spot (No Liquidation)</option>
+                  <option value={2}>2x Perp Futures</option>
+                  <option value={3}>3x Perp Futures</option>
+                  <option value={5}>5x Perp Futures (High Risk)</option>
+                </select>
+              ) : (
+                <select
+                  id="risk-lev"
+                  disabled={instrumentType === 'cash_equity'}
+                  value={instrumentType === 'cash_equity' ? 1 : leverageFactor}
+                  onChange={(e) => setLeverageFactor(Number(e.target.value))}
+                  className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-sm text-slate-100 disabled:opacity-50"
+                >
+                  <option value={1}>1x (Unleveraged)</option>
+                  <option value={2}>2x Leveraged ETF</option>
+                  <option value={3}>3x Leveraged ETF (SOXL/SOXS)</option>
+                </select>
+              )}
             </div>
           </div>
 
@@ -363,7 +405,8 @@ export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => voi
             <div className="p-5 rounded-xl bg-[#111827] border border-slate-800">
               <p className="text-xs text-slate-400">Recommended Position Size</p>
               <p className="mt-2 text-2xl font-semibold font-mono tabular-nums text-blue-300" data-testid="recommended-shares">
-                {sim.recommendedShares.toLocaleString()} <span className="text-sm font-sans text-slate-400">shares</span>
+                {fmtQty(sim.recommendedShares, plannedSymbol)}{' '}
+                <span className="text-sm font-sans text-slate-400">{isCryptoMode ? 'units' : 'shares'}</span>
               </p>
               <p className="mt-1 text-xs font-mono tabular-nums text-slate-400">
                 {fmtCurrency(sim.positionNotional)} ({fmtPct(sim.positionPctEquity, 1)} of equity)
@@ -376,7 +419,7 @@ export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => voi
                 {fmtCurrency(sim.effectiveRiskDollar)}
               </p>
               <p className="mt-1 text-xs font-mono tabular-nums text-slate-400">
-                Stop dist {fmtCurrency(sim.stopDistanceDollar)} ({fmtPct(sim.stopDistancePct, 1)})
+                Stop dist {fmtPrice(sim.stopDistanceDollar)} ({fmtPct(sim.stopDistancePct, 1)})
               </p>
             </div>
 
@@ -403,15 +446,15 @@ export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => voi
                 <span className="uppercase text-slate-400">({plannedDirection})</span>
               </p>
               <p className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
-                {sim.recommendedShares.toLocaleString()} sh · Entry {fmtCurrency(entryPrice)} · Stop {fmtCurrency(stopPrice)}
-                {plannedTarget2R ? ` · 2R Target ${fmtCurrency(plannedTarget2R)}` : ''}
+                {fmtQty(sim.recommendedShares, plannedSymbol)} {isCryptoMode ? 'units' : 'sh'} · Entry {fmtPrice(entryPrice)} · Stop {fmtPrice(stopPrice)}
+                {plannedTarget2R ? ` · 2R Target ${fmtPrice(plannedTarget2R)}` : ''}
               </p>
             </div>
             <button
               type="button"
               disabled={
                 stagePaperOrderMutation.isPending ||
-                sim.recommendedShares < 1 ||
+                (isCryptoMode ? sim.recommendedShares <= 0 : sim.recommendedShares < 1) ||
                 entryPrice <= 0 ||
                 stopPrice <= 0 ||
                 entryPrice === stopPrice
@@ -469,10 +512,14 @@ export function RiskSimulatorPage({ onOpenBlotter }: { onOpenBlotter?: () => voi
           <div className="rounded-xl bg-[#111827] border border-slate-800 overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-800">
               <h2 className="text-sm font-semibold text-slate-100">
-                Overnight Gap-Down Stress Test (Stop-Through Risk)
+                {isCryptoMode
+                  ? '24/7 Crypto Drawdown / Flash-Crash Stress Test'
+                  : 'Overnight Gap-Down Stress Test (Stop-Through Risk)'}
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Simulates index/underlying overnight gap openings where stop orders fill below your planned stop price.
+                {isCryptoMode
+                  ? 'Simulates sudden 24/7 liquidation cascades (-10% to -40%) where stop-market orders slip past planned stops.'
+                  : 'Simulates index/underlying overnight gap openings where stop orders fill below your planned stop price.'}
               </p>
             </div>
             <div className="overflow-x-auto">

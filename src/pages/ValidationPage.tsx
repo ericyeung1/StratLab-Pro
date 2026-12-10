@@ -13,6 +13,7 @@ import {
 import { ShieldCheck, Lock, Unlock, CheckCircle2, XCircle, AlertTriangle } from 'lucide-react';
 import { apiFetch, fmtCurrency, fmtPct, fmtSignedCurrency } from '../lib/api';
 import { MultiSymbolSelector } from '../components/SymbolSelector';
+import { hasAnyCryptoSymbol } from '../quant/cryptoUtils';
 import type { ValidationResult } from '../quant/types';
 
 export function ValidationPage() {
@@ -29,11 +30,16 @@ export function ValidationPage() {
   const [confirmHoldoutUnlock, setConfirmHoldoutUnlock] = useState(false);
   const [valResult, setValResult] = useState<ValidationResult | null>(null);
   const [gateNotice, setGateNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [startDate, setStartDate] = useState('2020-01-02');
+  const [endDate, setEndDate] = useState('2026-11-30');
+  const [commission, setCommission] = useState(0.005);
+  const [commissionBps, setCommissionBps] = useState(10);
+  const [slippageBps, setSlippageBps] = useState(5);
 
   const strategiesQuery = useQuery({
     queryKey: ['strategies'],
     queryFn: () =>
-      apiFetch<{ strategies: Array<{ id: number; name: string; universe: string[]; status: string }> }>(
+      apiFetch<{ strategies: Array<{ id: number; name: string; universe: string[]; timeframe?: string; status: string }> }>(
         '/api/strategies'
       ),
   });
@@ -45,21 +51,41 @@ export function ValidationPage() {
   useEffect(() => {
     if (activeStrategy?.universe?.length) {
       setSelectedSymbols(activeStrategy.universe);
+      const isCrypto = hasAnyCryptoSymbol(activeStrategy.universe);
+      setSlippageBps(isCrypto ? 10 : 5);
+      if (activeStrategy.timeframe === '4h') {
+        setStartDate('2025-10-01');
+        setEndDate('2026-12-01');
+        setTrainDays(180);
+        setTestDays(60);
+        setStepDays(45);
+      } else {
+        setStartDate('2020-01-02');
+        setEndDate('2026-11-30');
+        setTrainDays(540);
+        setTestDays(180);
+        setStepDays(120);
+      }
     }
   }, [activeStrategy?.id]);
 
+  const hasCrypto = hasAnyCryptoSymbol(selectedSymbols);
+
   const runValidationMutation = useMutation({
-    mutationFn: (unlockHoldout: boolean) =>
-      apiFetch<{ id: number; result: ValidationResult }>('/api/validations', {
+    mutationFn: (unlockHoldout: boolean) => {
+      const syms = selectedSymbols.length > 0 ? selectedSymbols : activeStrategy?.universe ?? ['SOXL', 'QQQ'];
+      const cryptoRun = hasAnyCryptoSymbol(syms);
+      return apiFetch<{ id: number; result: ValidationResult }>('/api/validations', {
         method: 'POST',
         body: JSON.stringify({
           strategyId: activeStrategy?.id ?? strategyId,
-          symbols: selectedSymbols.length > 0 ? selectedSymbols : activeStrategy?.universe ?? ['SOXL', 'QQQ'],
-          startDate: '2020-01-02',
-          endDate: '2026-11-30',
+          symbols: syms,
+          startDate,
+          endDate,
           initialCapital: 25000,
-          commissionPerShare: 0.005,
-          slippageBps: 5,
+          commissionPerShare: cryptoRun ? 0 : commission,
+          commissionBps: cryptoRun ? commissionBps : undefined,
+          slippageBps,
           mode,
           trainDays,
           testDays,
@@ -69,7 +95,8 @@ export function ValidationPage() {
           holdoutPct,
           unlockFinalHoldout: unlockHoldout,
         }),
-      }),
+      });
+    },
     onSuccess: (res) => {
       setValResult(res.result);
       setGateNotice(null);
@@ -161,7 +188,7 @@ export function ValidationPage() {
               <input
                 id="val-train"
                 type="number"
-                min={180}
+                min={60}
                 max={1500}
                 value={trainDays}
                 onChange={(e) => setTrainDays(Number(e.target.value) || 540)}
@@ -173,7 +200,7 @@ export function ValidationPage() {
               <input
                 id="val-test"
                 type="number"
-                min={60}
+                min={30}
                 max={730}
                 value={testDays}
                 onChange={(e) => setTestDays(Number(e.target.value) || 180)}
@@ -185,7 +212,7 @@ export function ValidationPage() {
               <input
                 id="val-step"
                 type="number"
-                min={30}
+                min={15}
                 max={365}
                 value={stepDays}
                 onChange={(e) => setStepDays(Number(e.target.value) || 120)}
@@ -231,6 +258,68 @@ export function ValidationPage() {
                 className="w-full h-10 px-2 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-xs text-slate-100"
               />
             </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+          <div>
+            <label htmlFor="val-start" className="block text-slate-400 mb-1">Start Date</label>
+            <input
+              id="val-start"
+              type="date"
+              value={startDate}
+              onChange={(e) => setStartDate(e.target.value)}
+              className="w-full h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+            />
+          </div>
+          <div>
+            <label htmlFor="val-end" className="block text-slate-400 mb-1">End Date</label>
+            <input
+              id="val-end"
+              type="date"
+              value={endDate}
+              onChange={(e) => setEndDate(e.target.value)}
+              className="w-full h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+            />
+          </div>
+          <div>
+            <label htmlFor="val-fee" className="block text-slate-400 mb-1">
+              {hasCrypto ? 'Exchange Fee (bps)' : 'Comm ($/sh)'}
+            </label>
+            {hasCrypto ? (
+              <input
+                id="val-fee"
+                type="number"
+                step={1}
+                min={0}
+                max={100}
+                value={commissionBps}
+                onChange={(e) => setCommissionBps(Number(e.target.value) || 0)}
+                className="w-full h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+              />
+            ) : (
+              <input
+                id="val-fee"
+                type="number"
+                step={0.001}
+                min={0}
+                value={commission}
+                onChange={(e) => setCommission(Number(e.target.value) || 0)}
+                className="w-full h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+              />
+            )}
+          </div>
+          <div>
+            <label htmlFor="val-slip" className="block text-slate-400 mb-1">Slippage (bps)</label>
+            <input
+              id="val-slip"
+              type="number"
+              min={0}
+              max={100}
+              value={slippageBps}
+              onChange={(e) => setSlippageBps(Number(e.target.value) || 0)}
+              className="w-full h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+            />
           </div>
         </div>
 

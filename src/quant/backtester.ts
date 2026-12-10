@@ -1,4 +1,11 @@
 import {
+  barsPerYearFor,
+  floorQty,
+  isCryptoSymbol,
+  isCryptoUniverse,
+  roundPrice,
+} from './cryptoUtils.ts';
+import {
   computeAllIndicators,
   computeDonchian,
   computeEMA,
@@ -37,11 +44,30 @@ interface DynamicIndicatorCache {
 
 interface MarketBenchmarkContext {
   bars: OHLCVBar[];
+  dates: string[];
   closes: number[];
   ema9: (number | null)[];
   ema21: (number | null)[];
   smaCache: Map<number, (number | null)[]>;
   byDate: Map<string, number>;
+}
+
+function findBenchmarkIdxOnOrBefore(ctx: MarketBenchmarkContext, dateKey: string): number | undefined {
+  const exact = ctx.byDate.get(dateKey);
+  if (exact !== undefined) return exact;
+  let lo = 0;
+  let hi = ctx.dates.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (ctx.dates[mid] <= dateKey) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best >= 0 ? best : undefined;
 }
 
 interface OpenPosition {
@@ -290,7 +316,7 @@ function evaluateRule(
   if (rule.market_above_sma !== undefined) {
     if (!marketCtx) return true;
     const dateKey = bar.timestamp.slice(0, 10);
-    const mIdx = marketCtx.byDate.get(dateKey);
+    const mIdx = findBenchmarkIdxOnOrBefore(marketCtx, dateKey);
     if (mIdx === undefined) return false;
     let smaArr = marketCtx.smaCache.get(rule.market_above_sma);
     if (!smaArr) {
@@ -305,7 +331,7 @@ function evaluateRule(
   if (rule.market_ema_uptrend !== undefined) {
     if (!marketCtx) return true;
     const dateKey = bar.timestamp.slice(0, 10);
-    const mIdx = marketCtx.byDate.get(dateKey);
+    const mIdx = findBenchmarkIdxOnOrBefore(marketCtx, dateKey);
     if (mIdx === undefined) return false;
     const fast = marketCtx.ema9[mIdx];
     const slow = marketCtx.ema21[mIdx];
@@ -321,6 +347,13 @@ function evaluateRule(
   }
 
   if (rule.time_stop_days !== undefined && pos) {
+    if (bar.timestamp.length > 10 && pos.entryDate.length > 10) {
+      const elapsedDays =
+        (Date.parse(bar.timestamp) - Date.parse(pos.entryDate)) / 86_400_000;
+      if (Number.isFinite(elapsedDays)) {
+        return elapsedDays >= rule.time_stop_days;
+      }
+    }
     return i - pos.entryBarIdx >= rule.time_stop_days;
   }
 
@@ -400,9 +433,18 @@ function applyParameterOverrides(spec: StrategySpec, overrides?: Record<string, 
   return cloned;
 }
 
-function classifyVolatilityRegime(atr: number | null, close: number): 'Low' | 'Normal' | 'High' {
+function classifyVolatilityRegime(
+  atr: number | null,
+  close: number,
+  isCrypto = false
+): 'Low' | 'Normal' | 'High' {
   if (!atr || close <= 0) return 'Normal';
   const atrPct = (atr / close) * 100;
+  if (isCrypto) {
+    if (atrPct < 3.0) return 'Low';
+    if (atrPct > 7.0) return 'High';
+    return 'Normal';
+  }
   if (atrPct < 1.8) return 'Low';
   if (atrPct > 4.2) return 'High';
   return 'Normal';
@@ -452,6 +494,9 @@ export function runBacktest(
   const spec = applyParameterOverrides(config.strategySpec, config.parameterOverrides);
   const activeSymbols = config.symbols.filter((s) => (barsBySymbol[s]?.length ?? 0) > 30);
 
+  const isIntraday = spec.timeframe !== '1d';
+  const keyOfBar = (b: OHLCVBar): string => (isIntraday ? b.timestamp : b.timestamp.slice(0, 10));
+
   const hashInput = JSON.stringify({
     spec,
     symbols: activeSymbols,
@@ -459,6 +504,7 @@ export function runBacktest(
     endDate: config.endDate,
     initialCapital: config.initialCapital,
     commissionPerShare: config.commissionPerShare,
+    commissionBps: config.commissionBps ?? spec.costs.commission_bps ?? null,
     slippageBps: config.slippageBps,
     sameBarResolution: config.sameBarResolution,
     seed,
@@ -471,18 +517,25 @@ export function runBacktest(
     ]);
   }
 
-  // Build broad-market benchmark context (SPY) for regime gate and Relative Strength Rating
-  const rawBenchmark = (config.benchmarkBars ?? barsBySymbol['SPY'] ?? [])
+  const allCrypto = isCryptoUniverse(activeSymbols);
+
+  // Build broad-market benchmark context (BTC-USD for crypto universes, SPY for equities)
+  const fallbackBenchBars = allCrypto
+    ? (barsBySymbol['BTC-USD'] ?? barsBySymbol[activeSymbols[0]] ?? [])
+    : (barsBySymbol['SPY'] ?? []);
+  const rawBenchmark = (config.benchmarkBars ?? fallbackBenchBars)
     .filter((b) => b.timestamp.slice(0, 10) <= config.endDate)
     .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
 
   let marketCtx: MarketBenchmarkContext | null = null;
   if (rawBenchmark.length >= 30) {
+    const bDates = rawBenchmark.map((b) => b.timestamp.slice(0, 10));
     const bCloses = rawBenchmark.map((b) => b.close);
     const bByDate = new Map<string, number>();
-    rawBenchmark.forEach((b, idx) => bByDate.set(b.timestamp.slice(0, 10), idx));
+    bDates.forEach((dt, idx) => bByDate.set(dt, idx));
     marketCtx = {
       bars: rawBenchmark,
+      dates: bDates,
       closes: bCloses,
       ema9: computeEMA(bCloses, 9),
       ema21: computeEMA(bCloses, 21),
@@ -501,10 +554,12 @@ export function runBacktest(
       rsSeries: (number | null)[] | null;
       cache: DynamicIndicatorCache;
       byDate: Map<string, number>;
+      isCrypto: boolean;
     }
   >();
 
   const dateSet = new Set<string>();
+  let hasWeekendBars = false;
   for (const sym of activeSymbols) {
     const raw = barsBySymbol[sym] ?? [];
     // Include warmup bars prior to startDate so indicators are ready on startDate
@@ -519,10 +574,15 @@ export function runBacktest(
     const rsSeries = marketCtx ? computeRelativeStrengthSeries(allBeforeEnd, marketCtx.bars) : null;
     const byDate = new Map<string, number>();
     allBeforeEnd.forEach((b, idx) => {
+      const k = keyOfBar(b);
       const d = b.timestamp.slice(0, 10);
-      byDate.set(d, idx);
+      byDate.set(k, idx);
       if (d >= config.startDate && d <= config.endDate) {
-        dateSet.add(d);
+        dateSet.add(k);
+        if (!hasWeekendBars) {
+          const dow = new Date(`${d}T12:00:00Z`).getUTCDay();
+          if (dow === 0 || dow === 6) hasWeekendBars = true;
+        }
       }
     });
 
@@ -538,6 +598,7 @@ export function runBacktest(
         donchianLow: new Map(),
       },
       byDate,
+      isCrypto: isCryptoSymbol(sym),
     });
   }
 
@@ -547,6 +608,28 @@ export function runBacktest(
       'Date range contains fewer than 5 trading bars.',
     ]);
   }
+
+  const isCryptoTimeline = allCrypto || hasWeekendBars;
+  const annualDays = isCryptoTimeline ? 365 : 252;
+  const borrowAnnualPct = spec.costs.borrow_fee_annual_pct ?? 0;
+
+  const computeLegCommission = (sym: string, qty: number, execPrice: number): number => {
+    const isCrypto = isCryptoSymbol(sym);
+    const configuredBps = config.commissionBps ?? spec.costs.commission_bps;
+    const effectiveBps = configuredBps !== undefined ? configuredBps : isCrypto ? 10 : 0;
+    if (effectiveBps > 0 || isCrypto) {
+      return qty * execPrice * (effectiveBps / 10000);
+    }
+    return qty * config.commissionPerShare;
+  };
+
+  const computeShortBorrowFee = (pos: OpenPosition, exitDate: string, qty: number): number => {
+    if (pos.direction !== 'short' || borrowAnnualPct <= 0) return 0;
+    const startMs = Date.parse(pos.entryDate.slice(0, 10));
+    const endMs = Date.parse(exitDate.slice(0, 10));
+    const heldDays = Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(1, (endMs - startMs) / 86_400_000) : 1;
+    return pos.entryPrice * qty * (borrowAnnualPct / 100) * (heldDays / annualDays);
+  };
 
   let cash = config.initialCapital;
   let realizedPnl = 0;
@@ -562,12 +645,18 @@ export function runBacktest(
   const equityCurve: EquityPoint[] = [];
 
   const useMarketBench = marketCtx !== null && marketCtx.bars.length > 0;
-  const benchSym = symData.has('SPY') ? 'SPY' : activeSymbols[0];
+  const benchSym = allCrypto
+    ? symData.has('BTC-USD')
+      ? 'BTC-USD'
+      : activeSymbols[0]
+    : symData.has('SPY')
+      ? 'SPY'
+      : activeSymbols[0];
   let benchStartPrice = 100;
   if (useMarketBench && marketCtx) {
     const firstBenchClose = timeline
-      .map((d) => {
-        const idx = marketCtx!.byDate.get(d);
+      .map((tk) => {
+        const idx = findBenchmarkIdxOnOrBefore(marketCtx!, tk.slice(0, 10));
         return idx !== undefined ? marketCtx!.bars[idx].close : undefined;
       })
       .find((v): v is number => v !== undefined);
@@ -600,7 +689,7 @@ export function runBacktest(
       const execPrice =
         pos.direction === 'long' ? bar.open * (1 - slipMult) : bar.open * (1 + slipMult);
       const exitSlip = Math.abs(bar.open - execPrice) * pos.shares;
-      const exitComm = pos.shares * config.commissionPerShare;
+      const exitComm = computeLegCommission(sym, pos.shares, execPrice) + computeShortBorrowFee(pos, date, pos.shares);
 
       const grossPnl =
         pos.direction === 'long'
@@ -615,7 +704,7 @@ export function runBacktest(
       totalCommissions += exitComm;
       totalSlippage += exitSlip;
 
-      const denomRisk = Math.max(1, pos.initialRiskPerShare * pos.shares);
+      const denomRisk = Math.max(1e-6, pos.initialRiskPerShare * pos.shares);
       trades.push({
         id: tradeSeq++,
         symbol: sym,
@@ -623,15 +712,15 @@ export function runBacktest(
         signalDate: pos.signalDate,
         entryDate: pos.entryDate,
         exitDate: date,
-        entryPrice: Number(pos.entryPrice.toFixed(2)),
-        exitPrice: Number(execPrice.toFixed(2)),
+        entryPrice: roundPrice(pos.entryPrice),
+        exitPrice: roundPrice(execPrice),
         shares: pos.shares,
-        stopPrice: Number(pos.stopPrice.toFixed(2)),
+        stopPrice: roundPrice(pos.stopPrice),
         grossPnl: Number(grossPnl.toFixed(2)),
         commission: Number(totalComm.toFixed(2)),
         slippageCost: Number(totalSlip.toFixed(2)),
         netPnl: Number(netPnl.toFixed(2)),
-        returnPct: Number(((netPnl / Math.max(1, pos.entryPrice * pos.shares)) * 100).toFixed(2)),
+        returnPct: Number(((netPnl / Math.max(1e-6, pos.entryPrice * pos.shares)) * 100).toFixed(2)),
         rMultiple: Number((netPnl / denomRisk).toFixed(2)),
         holdingBars: Math.max(1, barIdx - pos.entryBarIdx),
         exitReason: exitReq.reason,
@@ -665,6 +754,7 @@ export function runBacktest(
       const stopDist = fillPrice * (spec.risk.stop_loss_pct / 100);
       if (stopDist <= 0 || fillPrice <= 0) continue;
 
+      const fractional = config.allowFractional ?? sd.isCrypto;
       const currentEquity = computePortfolioEquity(cash, openPositions, symData, date);
       const maxPositionDollars = Math.min(
         cash * 0.98,
@@ -673,24 +763,24 @@ export function runBacktest(
 
       let targetShares = 0;
       if (spec.risk.position_sizing === 'fixed_dollar_risk') {
-        targetShares = Math.floor(spec.risk.risk_per_trade / stopDist);
+        targetShares = floorQty(spec.risk.risk_per_trade / stopDist, fractional);
       } else if (spec.risk.position_sizing === 'percent_equity_risk') {
         const riskDollars = currentEquity * (spec.risk.risk_per_trade / 100);
-        targetShares = Math.floor(riskDollars / stopDist);
+        targetShares = floorQty(riskDollars / stopDist, fractional);
       } else if (spec.risk.position_sizing === 'fixed_dollar_notional') {
-        targetShares = Math.floor(spec.risk.risk_per_trade / fillPrice);
+        targetShares = floorQty(spec.risk.risk_per_trade / fillPrice, fractional);
       } else if (spec.risk.position_sizing === 'fixed_shares') {
-        targetShares = Math.floor(spec.risk.risk_per_trade);
+        targetShares = floorQty(spec.risk.risk_per_trade, fractional);
       } else if (spec.risk.position_sizing === 'volatility_atr') {
         const atr = sd.ind.atr14[Math.max(0, barIdx - 1)] ?? stopDist;
-        targetShares = Math.floor(spec.risk.risk_per_trade / Math.max(0.01, atr * 2));
+        targetShares = floorQty(spec.risk.risk_per_trade / Math.max(1e-8, atr * 2), fractional);
       }
 
-      const maxAffordableShares = Math.floor(maxPositionDollars / fillPrice);
+      const maxAffordableShares = floorQty(maxPositionDollars / fillPrice, fractional);
       const shares = Math.max(0, Math.min(targetShares, maxAffordableShares));
-      if (shares < 1) continue;
+      if (fractional ? shares <= 0 || shares * fillPrice < 10 : shares < 1) continue;
 
-      const entryComm = shares * config.commissionPerShare;
+      const entryComm = computeLegCommission(sym, shares, fillPrice);
       const entrySlip = Math.abs(fillPrice - bar.open) * shares;
       if (shares * fillPrice + entryComm > cash) continue;
 
@@ -721,7 +811,11 @@ export function runBacktest(
         entrySlippage: entrySlip,
         scaledOut: false,
         movedToBreakeven: false,
-        volatilityRegime: classifyVolatilityRegime(sd.ind.atr14[prevBarIdx], sd.bars[prevBarIdx].close),
+        volatilityRegime: classifyVolatilityRegime(
+          sd.ind.atr14[prevBarIdx],
+          sd.bars[prevBarIdx].close,
+          sd.isCrypto
+        ),
         marketRegime: classifyMarketRegime(
           sd.bars[prevBarIdx].close,
           sd.ind.sma50[prevBarIdx],
@@ -784,7 +878,7 @@ export function runBacktest(
         const execPrice =
           pos.direction === 'long' ? rawFillPrice * (1 - slipMult) : rawFillPrice * (1 + slipMult);
         const exitSlip = Math.abs(rawFillPrice - execPrice) * pos.shares;
-        const exitComm = pos.shares * config.commissionPerShare;
+        const exitComm = computeLegCommission(sym, pos.shares, execPrice) + computeShortBorrowFee(pos, date, pos.shares);
         const grossPnl =
           pos.direction === 'long'
             ? (execPrice - pos.entryPrice) * pos.shares
@@ -801,7 +895,7 @@ export function runBacktest(
         totalCommissions += exitComm;
         totalSlippage += exitSlip;
 
-        const denomRisk = Math.max(1, pos.initialRiskPerShare * pos.shares);
+        const denomRisk = Math.max(1e-6, pos.initialRiskPerShare * pos.shares);
         trades.push({
           id: tradeSeq++,
           symbol: sym,
@@ -809,15 +903,15 @@ export function runBacktest(
           signalDate: pos.signalDate,
           entryDate: pos.entryDate,
           exitDate: date,
-          entryPrice: Number(pos.entryPrice.toFixed(2)),
-          exitPrice: Number(execPrice.toFixed(2)),
+          entryPrice: roundPrice(pos.entryPrice),
+          exitPrice: roundPrice(execPrice),
           shares: pos.shares,
-          stopPrice: Number(pos.stopPrice.toFixed(2)),
+          stopPrice: roundPrice(pos.stopPrice),
           grossPnl: Number(grossPnl.toFixed(2)),
           commission: Number(totalComm.toFixed(2)),
           slippageCost: Number(totalSlip.toFixed(2)),
           netPnl: Number(netPnl.toFixed(2)),
-          returnPct: Number(((netPnl / Math.max(1, pos.entryPrice * pos.shares)) * 100).toFixed(2)),
+          returnPct: Number(((netPnl / Math.max(1e-6, pos.entryPrice * pos.shares)) * 100).toFixed(2)),
           rMultiple: Number((netPnl / denomRisk).toFixed(2)),
           holdingBars: Math.max(1, barIdx - pos.entryBarIdx),
           exitReason: triggerReason,
@@ -846,7 +940,9 @@ export function runBacktest(
       }
 
       const scaleOutPct = spec.risk.scale_out_pct;
-      if (scaleOutPct !== undefined && !pos.scaledOut && pos.shares >= 2) {
+      const fractionalPos = config.allowFractional ?? sd.isCrypto;
+      const canScaleOut = fractionalPos ? pos.shares * bar.close >= 25 : pos.shares >= 2;
+      if (scaleOutPct !== undefined && !pos.scaledOut && canScaleOut) {
         const scaleAtR = spec.risk.scale_out_at_r;
         const scaleAfterDays = spec.risk.scale_out_after_days;
         const holdingNow = barIdx - pos.entryBarIdx;
@@ -873,12 +969,15 @@ export function runBacktest(
         }
 
         if (partialFillRaw !== null) {
-          const sellShares = Math.max(1, Math.min(pos.shares - 1, Math.floor(pos.shares * (scaleOutPct / 100))));
+          const sellShares = fractionalPos
+            ? floorQty(pos.shares * (scaleOutPct / 100), true)
+            : Math.max(1, Math.min(pos.shares - 1, Math.floor(pos.shares * (scaleOutPct / 100))));
+          if (sellShares <= 0 || sellShares >= pos.shares) continue;
           const slipMult = config.slippageBps / 10000;
           const execPrice =
             pos.direction === 'long' ? partialFillRaw * (1 - slipMult) : partialFillRaw * (1 + slipMult);
           const exitSlip = Math.abs(partialFillRaw - execPrice) * sellShares;
-          const exitComm = sellShares * config.commissionPerShare;
+          const exitComm = computeLegCommission(sym, sellShares, execPrice) + computeShortBorrowFee(pos, date, sellShares);
           const propEntryComm = pos.entryCommission * (sellShares / pos.shares);
           const propEntrySlip = pos.entrySlippage * (sellShares / pos.shares);
           const grossPnl =
@@ -897,7 +996,7 @@ export function runBacktest(
           totalCommissions += exitComm;
           totalSlippage += exitSlip;
 
-          const denomRisk = Math.max(1, pos.initialRiskPerShare * sellShares);
+          const denomRisk = Math.max(1e-6, pos.initialRiskPerShare * sellShares);
           trades.push({
             id: tradeSeq++,
             symbol: sym,
@@ -905,15 +1004,15 @@ export function runBacktest(
             signalDate: pos.signalDate,
             entryDate: pos.entryDate,
             exitDate: date,
-            entryPrice: Number(pos.entryPrice.toFixed(2)),
-            exitPrice: Number(execPrice.toFixed(2)),
+            entryPrice: roundPrice(pos.entryPrice),
+            exitPrice: roundPrice(execPrice),
             shares: sellShares,
-            stopPrice: Number(pos.stopPrice.toFixed(2)),
+            stopPrice: roundPrice(pos.stopPrice),
             grossPnl: Number(grossPnl.toFixed(2)),
             commission: Number(totalComm.toFixed(2)),
             slippageCost: Number(totalSlip.toFixed(2)),
             netPnl: Number(netPnl.toFixed(2)),
-            returnPct: Number(((netPnl / Math.max(1, pos.entryPrice * sellShares)) * 100).toFixed(2)),
+            returnPct: Number(((netPnl / Math.max(1e-6, pos.entryPrice * sellShares)) * 100).toFixed(2)),
             rMultiple: Number((netPnl / denomRisk).toFixed(2)),
             holdingBars: Math.max(1, barIdx - pos.entryBarIdx),
             exitReason: partialReason,
@@ -921,7 +1020,7 @@ export function runBacktest(
             marketRegime: pos.marketRegime,
           });
 
-          pos.shares -= sellShares;
+          pos.shares = fractionalPos ? Number((pos.shares - sellShares).toFixed(6)) : pos.shares - sellShares;
           pos.entryCommission = Math.max(0, pos.entryCommission - propEntryComm);
           pos.entrySlippage = Math.max(0, pos.entrySlippage - propEntrySlip);
           pos.scaledOut = true;
@@ -1018,7 +1117,7 @@ export function runBacktest(
 
     let benchPrice = lastBenchPrice;
     if (useMarketBench && marketCtx) {
-      const mIdx = marketCtx.byDate.get(date);
+      const mIdx = findBenchmarkIdxOnOrBefore(marketCtx, date.slice(0, 10));
       if (mIdx !== undefined) {
         benchPrice = marketCtx.bars[mIdx].close;
         lastBenchPrice = benchPrice;
@@ -1030,7 +1129,7 @@ export function runBacktest(
         lastBenchPrice = benchPrice;
       }
     }
-    const benchmarkEquity = config.initialCapital * (benchPrice / Math.max(0.01, benchStartPrice));
+    const benchmarkEquity = config.initialCapital * (benchPrice / Math.max(1e-8, benchStartPrice));
 
     equityCurve.push({
       date,
@@ -1045,37 +1144,44 @@ export function runBacktest(
     prevDayEquity = equity;
   }
 
-  // Compute daily returns for Sharpe / Sortino / Monthly Returns
-  const dailyReturns: number[] = [];
+  // Compute bar returns for Sharpe / Sortino / Monthly Returns (accurate 252 vs 365 & intraday scaling)
+  const barReturns: number[] = [];
   for (let i = 1; i < equityCurve.length; i++) {
     const prev = equityCurve[i - 1].equity;
     const curr = equityCurve[i].equity;
-    if (prev > 0) dailyReturns.push((curr - prev) / prev);
+    if (prev > 0) barReturns.push((curr - prev) / prev);
   }
 
-  const meanDaily =
-    dailyReturns.length > 0
-      ? dailyReturns.reduce((a, b) => a + b, 0) / dailyReturns.length
+  const meanBar =
+    barReturns.length > 0
+      ? barReturns.reduce((a, b) => a + b, 0) / barReturns.length
       : 0;
   const variance =
-    dailyReturns.length > 1
-      ? dailyReturns.reduce((s, r) => s + (r - meanDaily) ** 2, 0) / (dailyReturns.length - 1)
+    barReturns.length > 1
+      ? barReturns.reduce((s, r) => s + (r - meanBar) ** 2, 0) / (barReturns.length - 1)
       : 0;
-  const stdDaily = Math.sqrt(variance);
-  const downside = dailyReturns.filter((r) => r < 0);
+  const stdBar = Math.sqrt(variance);
+  const downside = barReturns.filter((r) => r < 0);
   const downVar =
     downside.length > 0
-      ? downside.reduce((s, r) => s + r * r, 0) / dailyReturns.length
+      ? downside.reduce((s, r) => s + r * r, 0) / barReturns.length
       : 0;
   const downStd = Math.sqrt(downVar);
 
-  const sharpeRatio = stdDaily > 1e-9 ? (meanDaily / stdDaily) * Math.sqrt(252) : 0;
-  const sortinoRatio = downStd > 1e-9 ? (meanDaily / downStd) * Math.sqrt(252) : 0;
+  const annualBars = barsPerYearFor(spec.timeframe, isCryptoTimeline);
+  const sharpeRatio = stdBar > 1e-9 ? (meanBar / stdBar) * Math.sqrt(annualBars) : 0;
+  const sortinoRatio = downStd > 1e-9 ? (meanBar / downStd) * Math.sqrt(annualBars) : 0;
 
   const finalPoint = equityCurve[equityCurve.length - 1];
   const finalEquity = finalPoint?.equity ?? config.initialCapital;
   const totalReturnPct = ((finalEquity - config.initialCapital) / config.initialCapital) * 100;
-  const years = Math.max(0.1, timeline.length / 252);
+  const firstMs = Date.parse(timeline[0]);
+  const lastMs = Date.parse(timeline[timeline.length - 1]);
+  const calendarYears =
+    Number.isFinite(firstMs) && Number.isFinite(lastMs) && lastMs > firstMs
+      ? (lastMs - firstMs) / (365.25 * 86_400_000)
+      : timeline.length / annualBars;
+  const years = Math.max(0.1, calendarYears);
   const cagrPct =
     finalEquity > 0 ? (Math.pow(finalEquity / config.initialCapital, 1 / years) - 1) * 100 : -100;
 

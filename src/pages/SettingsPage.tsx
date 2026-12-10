@@ -49,7 +49,14 @@ interface SettingsResponse {
     quotaLimit: number;
     quotaRemaining: number;
   };
-  aiProviders: Array<{ id: string; name: string; configured: boolean; envVar: string }>;
+  aiProviders: Array<{
+    id: string;
+    name: string;
+    configured: boolean;
+    envVar: string;
+    baseUrl?: string;
+    statusMessage?: string;
+  }>;
   aiUsage: { calls: number; total_tokens: number; total_cost_usd: number };
 }
 
@@ -168,6 +175,18 @@ export function SettingsPage() {
       }),
     onSuccess: (res) => setNotice({ ok: true, text: res.message || 'Test alert delivered.' }),
     onError: (err) => setNotice({ ok: false, text: err instanceof Error ? err.message : 'Webhook test failed.' }),
+  });
+
+  const testOmniRouteMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<{ reachable: boolean; baseUrl: string; message: string }>('/api/ai/omniroute/test', {
+        method: 'POST',
+      }),
+    onSuccess: (res) => {
+      setNotice({ ok: res.reachable, text: res.message });
+      qc.invalidateQueries({ queryKey: ['ai-providers'] });
+    },
+    onError: (err) => setNotice({ ok: false, text: err instanceof Error ? err.message : 'OmniRoute check failed.' }),
   });
 
   const connectMoomooMutation = useMutation({
@@ -406,13 +425,35 @@ export function SettingsPage() {
           <div className="divide-y divide-slate-800/70 text-xs">
             {aiProviders.map((p) => (
               <div key={p.id} className="py-3 flex items-center justify-between gap-3">
-                <div>
-                  <p className="font-medium text-slate-100">{p.name}</p>
-                  <p className="font-mono text-[11px] text-slate-500 mt-0.5">Env: {p.envVar}</p>
+                <div className="min-w-0">
+                  <p className="font-medium text-slate-100">
+                    {p.name}
+                    {p.id === 'omniroute' && (
+                      <span className="ml-2 font-mono text-[10px] text-blue-300">Default Router</span>
+                    )}
+                  </p>
+                  <p className="font-mono text-[11px] text-slate-500 mt-0.5 truncate">
+                    {p.id === 'omniroute'
+                      ? `${p.baseUrl || 'http://127.0.0.1:20128/v1'} · Env: OMNIROUTE_BASE_URL / OMNIROUTE_API_KEY`
+                      : `Env: ${p.envVar}`}
+                  </p>
                 </div>
-                <span className={p.configured ? 'text-emerald-400 font-medium' : 'text-slate-500'}>
-                  {p.configured ? 'Configured on Server' : 'Not Set in Environment'}
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {p.id === 'omniroute' ? (
+                    <button
+                      type="button"
+                      disabled={testOmniRouteMutation.isPending}
+                      onClick={() => testOmniRouteMutation.mutate()}
+                      className="h-8 px-2.5 rounded-md bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-slate-200 cursor-pointer whitespace-nowrap"
+                    >
+                      {testOmniRouteMutation.isPending ? 'Checking...' : 'Test Container'}
+                    </button>
+                  ) : (
+                    <span className={p.configured ? 'text-emerald-400 font-medium' : 'text-slate-500'}>
+                      {p.configured ? 'Configured on Server' : 'Not Set in Environment'}
+                    </span>
+                  )}
+                </div>
               </div>
             ))}
           </div>

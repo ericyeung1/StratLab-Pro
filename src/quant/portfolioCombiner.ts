@@ -1,4 +1,5 @@
 import { runBacktest } from './backtester.ts';
+import { isCryptoUniverse } from './cryptoUtils.ts';
 import type {
   OHLCVBar,
   PortfolioBlendComponent,
@@ -21,6 +22,7 @@ export interface PortfolioBlendConfig {
   endDate: string;
   initialCapital: number;
   commissionPerShare: number;
+  commissionBps?: number;
   slippageBps: number;
   sameBarResolution?: 'stop_first' | 'target_first';
   applyMarketRegimeGate?: boolean;
@@ -65,7 +67,9 @@ export function runPortfolioBlend(
     normWeight: it.weightPct / totalWeight,
   }));
 
-  const spyBars = benchmarkBars ?? barsBySymbol['SPY'];
+  const allBlendSyms = normalized.flatMap((it) => it.symbols);
+  const allCrypto = isCryptoUniverse(allBlendSyms);
+  const spyBars = benchmarkBars ?? (allCrypto ? barsBySymbol['BTC-USD'] : barsBySymbol['SPY']);
   const componentRuns = normalized.map((item) => {
     const specCopy: StrategySpec = JSON.parse(JSON.stringify(item.spec));
     if (config.applyMarketRegimeGate) {
@@ -91,6 +95,7 @@ export function runPortfolioBlend(
         endDate: config.endDate,
         initialCapital: allocatedCapital,
         commissionPerShare: config.commissionPerShare,
+        commissionBps: config.commissionBps,
         slippageBps: config.slippageBps,
         sameBarResolution: config.sameBarResolution ?? 'stop_first',
         seed: 42,
@@ -183,7 +188,19 @@ export function runPortfolioBlend(
 
   const finalEquity = equityCurve[equityCurve.length - 1]?.blendedEquity ?? config.initialCapital;
   const totalReturnPct = ((finalEquity - config.initialCapital) / Math.max(1, config.initialCapital)) * 100;
-  const years = Math.max(0.1, dates.length / 252);
+  const hasWeekends = dates.some((d) => {
+    const dow = new Date(`${d.slice(0, 10)}T12:00:00Z`).getUTCDay();
+    return dow === 0 || dow === 6;
+  });
+  const annualDays = allCrypto || hasWeekends ? 365 : 252;
+  const firstMs = dates.length > 0 ? Date.parse(dates[0].slice(0, 10)) : NaN;
+  const lastMs = dates.length > 1 ? Date.parse(dates[dates.length - 1].slice(0, 10)) : NaN;
+  const years = Math.max(
+    0.1,
+    Number.isFinite(firstMs) && Number.isFinite(lastMs) && lastMs > firstMs
+      ? (lastMs - firstMs) / (365.25 * 86_400_000)
+      : dates.length / annualDays
+  );
   const cagrPct =
     finalEquity > 0 ? (Math.pow(finalEquity / Math.max(1, config.initialCapital), 1 / years) - 1) * 100 : -100;
 
@@ -201,8 +218,8 @@ export function runPortfolioBlend(
     downside.length > 0 ? downside.reduce((s, r) => s + r * r, 0) / blendedDailyReturns.length : 0;
   const downStd = Math.sqrt(downVar);
 
-  const sharpeRatio = stdDaily > 1e-9 ? (meanDaily / stdDaily) * Math.sqrt(252) : 0;
-  const sortinoRatio = downStd > 1e-9 ? (meanDaily / downStd) * Math.sqrt(252) : 0;
+  const sharpeRatio = stdDaily > 1e-9 ? (meanDaily / stdDaily) * Math.sqrt(annualDays) : 0;
+  const sortinoRatio = downStd > 1e-9 ? (meanDaily / downStd) * Math.sqrt(annualDays) : 0;
   const maxDrawdownPct = equityCurve.reduce((m, pt) => Math.max(m, Math.abs(pt.drawdownPct)), 0);
 
   const components: PortfolioBlendComponent[] = componentRuns.map((r) => ({

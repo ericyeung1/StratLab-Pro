@@ -1,4 +1,5 @@
 import { runBacktest } from './backtester.ts';
+import { floorQty, isCryptoUniverse, roundPrice } from './cryptoUtils.ts';
 import type {
   ApprovalGateCheck,
   BacktestConfig,
@@ -190,6 +191,9 @@ export function runWalkForwardValidation(
     }
   }
   const allDates = Array.from(dateSet).sort();
+  const isCrypto = isCryptoUniverse(req.baseConfig.symbols);
+  const daysPerYear = isCrypto ? 365 : 252;
+
   const holdoutSplitIdx = Math.max(
     60,
     Math.floor(allDates.length * (1 - req.holdoutPct / 100))
@@ -199,9 +203,9 @@ export function runWalkForwardValidation(
   const holdoutStart = holdoutDates[0] ?? req.baseConfig.endDate;
   const holdoutEnd = holdoutDates[holdoutDates.length - 1] ?? req.baseConfig.endDate;
 
-  const trainBars = Math.max(60, Math.round((req.trainDays / 365) * 252));
-  const testBars = Math.max(25, Math.round((req.testDays / 365) * 252));
-  const stepBars = Math.max(20, Math.round((req.stepDays / 365) * 252));
+  const trainBars = Math.max(60, Math.round((req.trainDays / 365) * daysPerYear));
+  const testBars = Math.max(25, Math.round((req.testDays / 365) * daysPerYear));
+  const stepBars = Math.max(20, Math.round((req.stepDays / 365) * daysPerYear));
 
   const windows: WalkForwardWindowResult[] = [];
   const allOosTrades: BacktestTrade[] = [];
@@ -321,12 +325,18 @@ export function runWalkForwardValidation(
     { scenario: 'Severe Stress (2x Comm, 3x Slippage)', cMult: 2, sMult: 3 },
   ];
 
+  const baseCommBps =
+    req.baseConfig.commissionBps ??
+    req.baseConfig.strategySpec.costs.commission_bps ??
+    (isCrypto ? 10 : undefined);
+
   const stressTests: StressTestRow[] = stressScenarios.map((sc) => {
     const r = runBacktest(
       {
         ...req.baseConfig,
         endDate: devEnd,
         commissionPerShare: req.baseConfig.commissionPerShare * sc.cMult,
+        commissionBps: baseCommBps !== undefined ? baseCommBps * sc.cMult : undefined,
         slippageBps: req.baseConfig.slippageBps * sc.sMult,
       },
       barsBySymbol
@@ -504,15 +514,17 @@ function runMonteCarloTrades(
 
 export function simulatePortfolioRisk(input: RiskSimulationInput): RiskSimulationOutput {
   const warnings: string[] = [];
+  const isCrypto = input.instrumentType === 'crypto_spot' || input.instrumentType === 'crypto_perp';
+  const fractional = input.allowFractional ?? isCrypto;
   const riskBudgetDollar = input.accountEquity * (input.riskPerTradePct / 100);
   const stopDistanceDollar = Math.abs(input.entryPrice - input.stopPrice);
   const stopDistancePct =
     input.entryPrice > 0 ? (stopDistanceDollar / input.entryPrice) * 100 : 0;
 
-  const rawShares = stopDistanceDollar > 0 ? Math.floor(riskBudgetDollar / stopDistanceDollar) : 0;
+  const rawShares = stopDistanceDollar > 0 ? floorQty(riskBudgetDollar / stopDistanceDollar, fractional) : 0;
   const maxPositionDollars = input.accountEquity * (input.maxPositionPctEquity / 100);
   const maxSharesByCap =
-    input.entryPrice > 0 ? Math.floor(maxPositionDollars / input.entryPrice) : 0;
+    input.entryPrice > 0 ? floorQty(maxPositionDollars / input.entryPrice, fractional) : 0;
 
   const recommendedShares = Math.max(0, Math.min(rawShares, maxSharesByCap));
   const cappedByMaxPosition = rawShares > maxSharesByCap && maxSharesByCap > 0;
@@ -530,14 +542,17 @@ export function simulatePortfolioRisk(input: RiskSimulationInput): RiskSimulatio
   const totalPortfolioHeatPct =
     input.accountEquity > 0 ? (totalPortfolioHeatDollar / input.accountEquity) * 100 : 0;
 
-  const effLev = input.instrumentType === 'leveraged_etf' ? Math.max(1, input.leverageFactor) : 1;
+  const effLev =
+    input.instrumentType === 'leveraged_etf' || input.instrumentType === 'crypto_perp'
+      ? Math.max(1, input.leverageFactor)
+      : 1;
 
-  const underlyingGaps = [-3, -5, -8, -12];
+  const underlyingGaps = isCrypto ? [-10, -20, -30, -40] : [-3, -5, -8, -12];
   const gapScenarios = underlyingGaps.map((uGap) => {
-    const effectiveGapPct = Math.max(-90, uGap * effLev);
+    const effectiveGapPct = Math.max(-95, uGap * effLev);
     const newPosGapLoss = positionNotional * (Math.abs(effectiveGapPct) / 100);
     const existingGapLoss = input.existingPositions.reduce((sum, p) => {
-      const pGapPct = Math.min(90, Math.abs(uGap) * Math.max(1, p.leverageFactor));
+      const pGapPct = Math.min(95, Math.abs(uGap) * Math.max(1, p.leverageFactor));
       return sum + p.shares * p.currentPrice * (pGapPct / 100);
     }, 0);
     const projectedLossDollar = newPosGapLoss + existingGapLoss;
@@ -564,7 +579,15 @@ export function simulatePortfolioRisk(input: RiskSimulationInput): RiskSimulatio
       `${effLev}x leveraged ETF carries overnight gap amplification and volatility decay; stop orders will not protect against an open gap below stop.`
     );
   }
-  if (stopDistancePct < 1.5 && stopDistancePct > 0) {
+  if (input.instrumentType === 'crypto_perp' && effLev > 1) {
+    const approxLiqPct = (100 / effLev) * 0.9;
+    warnings.push(
+      `${effLev}x crypto perpetual carries 24/7 liquidation risk (~${approxLiqPct.toFixed(0)}% adverse move) plus 8-hour funding rate drag.`
+    );
+  }
+  if (isCrypto && stopDistancePct > 0 && stopDistancePct < 4) {
+    warnings.push('Tight crypto stop (< 4%) has high stop-hunt / wick-out probability in 24/7 markets.');
+  } else if (!isCrypto && stopDistancePct < 1.5 && stopDistancePct > 0) {
     warnings.push('Very tight stop distance (< 1.5%) increases whip-saw stop-out probability.');
   }
   if (cappedByMaxPosition) {
@@ -575,7 +598,7 @@ export function simulatePortfolioRisk(input: RiskSimulationInput): RiskSimulatio
 
   return {
     riskBudgetDollar: Number(riskBudgetDollar.toFixed(2)),
-    stopDistanceDollar: Number(stopDistanceDollar.toFixed(2)),
+    stopDistanceDollar: roundPrice(stopDistanceDollar),
     stopDistancePct: Number(stopDistancePct.toFixed(2)),
     recommendedShares,
     positionNotional: Number(positionNotional.toFixed(2)),

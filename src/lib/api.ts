@@ -1,3 +1,5 @@
+import { isCryptoSymbol, priceDecimals } from '../quant/cryptoUtils';
+
 // In-memory session token (never written to localStorage/sessionStorage)
 let sessionToken: string | null = null;
 let onUnauthorizedCallback: (() => void) | null = null;
@@ -125,6 +127,39 @@ export function fmtNum(val: number | null | undefined, digits = 2): string {
   });
 }
 
+export function fmtPrice(val: number | null | undefined): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '—';
+  const dec = priceDecimals(val);
+  const sign = val < 0 ? '-' : '';
+  return `${sign}$${Math.abs(val).toLocaleString('en-US', {
+    minimumFractionDigits: dec,
+    maximumFractionDigits: dec,
+  })}`;
+}
+
+export function fmtQty(val: number | null | undefined, symbol?: string): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '—';
+  const isFrac = !Number.isInteger(val) || (symbol ? isCryptoSymbol(symbol) : false);
+  if (!isFrac) {
+    return Math.round(val).toLocaleString('en-US');
+  }
+  const abs = Math.abs(val);
+  const maxFrac = abs >= 1000 ? 2 : abs >= 1 ? 4 : 6;
+  return val.toLocaleString('en-US', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: maxFrac,
+  });
+}
+
+export function fmtCompactVol(val: number | null | undefined): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '—';
+  const abs = Math.abs(val);
+  if (abs >= 1e9) return `${(val / 1e9).toFixed(1)}B`;
+  if (abs >= 1e6) return `${(val / 1e6).toFixed(1)}M`;
+  if (abs >= 1e3) return `${(val / 1e3).toFixed(1)}K`;
+  return String(Math.round(val));
+}
+
 export function csvCell(val: unknown): string {
   const s = String(val ?? '');
   const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
@@ -138,7 +173,10 @@ export function classifyDataSource(provider: string | null | undefined): {
   toneClass: string;
 } {
   const p = (provider || '').toLowerCase();
-  if (p.includes('yahoo')) {
+  if (p.includes('binance') || p.includes('coinbase')) {
+    return { label: 'Live Crypto', shortLabel: 'Live', isLive: true, toneClass: 'text-emerald-400' };
+  }
+  if (p.includes('yahoo') && !p.includes('fallback')) {
     return { label: 'Live Yahoo', shortLabel: 'Live', isLive: true, toneClass: 'text-emerald-400' };
   }
   if (p.includes('csv')) {

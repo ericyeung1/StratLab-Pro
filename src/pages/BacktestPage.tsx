@@ -20,15 +20,19 @@ import {
   downloadTextFile,
   fmtCurrency,
   fmtPct,
+  fmtPrice,
+  fmtQty,
   fmtSignedCurrency,
 } from '../lib/api';
 import { MultiSymbolSelector } from '../components/SymbolSelector';
+import { hasAnyCryptoSymbol, roundPrice } from '../quant/cryptoUtils';
 import type { BacktestResult, BacktestTrade, BreakdownBucket } from '../quant/types';
 
 interface StrategyOption {
   id: number;
   name: string;
   universe: string[];
+  timeframe?: string;
   current_version: number;
 }
 
@@ -59,7 +63,7 @@ function TradeCandlestickShape(props: any) {
   const { x, y, width, height, payload } = props;
   if (!payload || typeof y !== 'number' || typeof height !== 'number') return null;
   const { open, close, high, low } = payload;
-  const range = Math.max(0.0001, high - low);
+  const range = Math.max(1e-9, high - low);
   const pxPerDollar = height / range;
   const openY = y + (high - open) * pxPerDollar;
   const closeY = y + (high - close) * pxPerDollar;
@@ -96,8 +100,10 @@ export function BacktestPage({ initialRunId }: { initialRunId?: number | null })
   const [endDate, setEndDate] = useState('2026-11-30');
   const [initialCapital, setInitialCapital] = useState(25000);
   const [commission, setCommission] = useState(0.005);
+  const [commissionBps, setCommissionBps] = useState(10);
   const [slippageBps, setSlippageBps] = useState(5);
   const [sameBarRule, setSameBarRule] = useState<'stop_first' | 'target_first'>('stop_first');
+  const hasCryptoSelected = useMemo(() => hasAnyCryptoSymbol(selectedSymbols), [selectedSymbols]);
   const [activeRunId, setActiveRunId] = useState<number | null>(initialRunId ?? null);
   const [compareRunId, setCompareRunId] = useState<number | null>(null);
   const [equityMode, setEquityMode] = useState<'dollar' | 'pct' | 'log'>('dollar');
@@ -165,11 +171,12 @@ export function BacktestPage({ initialRunId }: { initialRunId?: number | null })
     enabled: compareRunId !== null && compareRunId !== activeRunId,
   });
 
+  const replayTimeframe = inspectedTrade?.entryDate.includes('T') ? '4h' : '1d';
   const tradeCandlesQuery = useQuery({
-    queryKey: ['trade-candles', inspectedTrade?.symbol],
+    queryKey: ['trade-candles', inspectedTrade?.symbol, replayTimeframe],
     queryFn: () =>
       apiFetch<{ candles: TradeCandleRow[] }>(
-        `/api/data/candles?symbol=${encodeURIComponent(inspectedTrade!.symbol)}&timeframe=1d&adjustment=forward&limit=2500`
+        `/api/data/candles?symbol=${encodeURIComponent(inspectedTrade!.symbol)}&timeframe=${replayTimeframe}&adjustment=forward&limit=2500`
       ),
     enabled: inspectedTrade !== null,
   });
@@ -198,7 +205,8 @@ export function BacktestPage({ initialRunId }: { initialRunId?: number | null })
           startDate,
           endDate,
           initialCapital,
-          commissionPerShare: commission,
+          commissionPerShare: hasCryptoSelected ? 0 : commission,
+          commissionBps: hasCryptoSelected ? commissionBps : undefined,
           slippageBps,
           sameBarResolution: sameBarRule,
           seed: 42,
@@ -270,11 +278,11 @@ th,td{border:1px solid #d1d5db;padding:8px;text-align:left;font-size:13px}.grid{
 <div class="box"><strong>Win Rate / PF</strong><br/>${m.winRatePct.toFixed(1)}% / ${m.profitFactor.toFixed(2)}</div>
 </div>
 <h2>Trade Ledger (${result.trades.length} trades)</h2>
-<table><thead><tr><th>#</th><th>Symbol</th><th>Entry</th><th>Exit</th><th>Shares</th><th>Net P&L</th><th>R</th><th>Reason</th></tr></thead><tbody>
+<table><thead><tr><th>#</th><th>Symbol</th><th>Entry</th><th>Exit</th><th>Qty</th><th>Net P&L</th><th>R</th><th>Reason</th></tr></thead><tbody>
 ${result.trades
   .map(
     (t) =>
-      `<tr><td>${t.id}</td><td>${esc(t.symbol)}</td><td>${esc(t.entryDate)} ($${t.entryPrice})</td><td>${esc(t.exitDate)} ($${t.exitPrice})</td><td>${t.shares}</td><td>$${t.netPnl}</td><td>${t.rMultiple}R</td><td>${esc(t.exitReason)}</td></tr>`
+      `<tr><td>${t.id}</td><td>${esc(t.symbol)}</td><td>${esc(t.entryDate)} (${esc(fmtPrice(t.entryPrice))})</td><td>${esc(t.exitDate)} (${esc(fmtPrice(t.exitPrice))})</td><td>${esc(fmtQty(t.shares, t.symbol))}</td><td>${esc(fmtSignedCurrency(t.netPnl))}</td><td>${t.rMultiple}R</td><td>${esc(t.exitReason)}</td></tr>`
   )
   .join('')}
 </tbody></table></body></html>`;
@@ -335,18 +343,20 @@ ${result.trades
     if (!inspectedTrade) return { data: [], domain: [0, 100] as [number, number], entryLabel: '', exitLabel: '' };
     const all = tradeCandlesQuery.data?.candles ?? [];
     if (all.length === 0) return { data: [], domain: [0, 100] as [number, number], entryLabel: '', exitLabel: '' };
-    const entryPrefix = inspectedTrade.entryDate.slice(0, 10);
-    const exitPrefix = inspectedTrade.exitDate.slice(0, 10);
-    let entryIdx = all.findIndex((c) => c.timestamp.slice(0, 10) >= entryPrefix);
+    const isIntraday = inspectedTrade.entryDate.includes('T');
+    const matchKey = (ts: string) => (isIntraday ? ts.slice(0, 16) : ts.slice(0, 10));
+    const entryPrefix = matchKey(inspectedTrade.entryDate);
+    const exitPrefix = matchKey(inspectedTrade.exitDate);
+    let entryIdx = all.findIndex((c) => matchKey(c.timestamp) >= entryPrefix);
     if (entryIdx < 0) entryIdx = Math.max(0, all.length - 40);
-    let exitIdx = all.findIndex((c) => c.timestamp.slice(0, 10) >= exitPrefix);
+    let exitIdx = all.findIndex((c) => matchKey(c.timestamp) >= exitPrefix);
     if (exitIdx < 0) exitIdx = Math.min(all.length - 1, entryIdx + 12);
 
     const startIdx = Math.max(0, entryIdx - 14);
     const endIdx = Math.min(all.length - 1, exitIdx + 12);
     const slice = all.slice(startIdx, endIdx + 1).map((c) => ({
       ...c,
-      shortDate: c.timestamp.slice(2, 10),
+      shortDate: isIntraday ? c.timestamp.slice(5, 16) : c.timestamp.slice(2, 10),
       candleRange: [c.low, c.high] as [number, number],
     }));
 
@@ -356,13 +366,13 @@ ${result.trades
       if (c.low < min) min = c.low;
       if (c.high > max) max = c.high;
     }
-    const pad = (max - min) * 0.08 || 1;
-    const entryLabel = slice.find((c) => c.timestamp.slice(0, 10) >= entryPrefix)?.shortDate || '';
-    const exitLabel = slice.find((c) => c.timestamp.slice(0, 10) >= exitPrefix)?.shortDate || '';
+    const pad = (max - min) * 0.08 || Math.max(min * 0.02, 1e-6);
+    const entryLabel = slice.find((c) => matchKey(c.timestamp) >= entryPrefix)?.shortDate || '';
+    const exitLabel = slice.find((c) => matchKey(c.timestamp) >= exitPrefix)?.shortDate || '';
 
     return {
       data: slice,
-      domain: [Number((min - pad).toFixed(2)), Number((max + pad).toFixed(2))] as [number, number],
+      domain: [Math.max(0, roundPrice(min - pad)), roundPrice(max + pad)] as [number, number],
       entryLabel,
       exitLabel,
     };
@@ -422,13 +432,25 @@ ${result.trades
                 const id = Number(e.target.value);
                 setStrategyId(id);
                 const st = strategiesQuery.data?.strategies.find((s) => s.id === id);
-                if (st) setSelectedSymbols(st.universe);
+                if (st) {
+                  setSelectedSymbols(st.universe);
+                  if (st.timeframe && st.timeframe !== '1d') {
+                    setStartDate('2025-10-01');
+                  } else {
+                    setStartDate('2021-01-04');
+                  }
+                  if (hasAnyCryptoSymbol(st.universe)) {
+                    setSlippageBps(10);
+                  } else {
+                    setSlippageBps(5);
+                  }
+                }
               }}
               className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 text-sm text-slate-100"
             >
               {(strategiesQuery.data?.strategies ?? []).map((s) => (
                 <option key={s.id} value={s.id}>
-                  {s.name} (v{s.current_version})
+                  {s.name} ({s.timeframe || '1d'} · v{s.current_version})
                 </option>
               ))}
             </select>
@@ -493,20 +515,38 @@ ${result.trades
           </div>
 
           <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label htmlFor="bt-comm" className="block text-xs font-medium text-slate-400 mb-1.5">
-                Comm ($/sh)
-              </label>
-              <input
-                id="bt-comm"
-                type="number"
-                min={0}
-                step={0.001}
-                value={commission}
-                onChange={(e) => setCommission(Number(e.target.value))}
-                className="w-full h-10 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-xs text-slate-100"
-              />
-            </div>
+            {hasCryptoSelected ? (
+              <div>
+                <label htmlFor="bt-comm-bps" className="block text-xs font-medium text-emerald-300 mb-1.5">
+                  Exchange Fee (bps)
+                </label>
+                <input
+                  id="bt-comm-bps"
+                  type="number"
+                  min={0}
+                  max={200}
+                  step={1}
+                  value={commissionBps}
+                  onChange={(e) => setCommissionBps(Number(e.target.value))}
+                  className="w-full h-10 px-2.5 rounded-lg bg-[#0B0F17] border border-emerald-700/60 font-mono text-xs text-slate-100"
+                />
+              </div>
+            ) : (
+              <div>
+                <label htmlFor="bt-comm" className="block text-xs font-medium text-slate-400 mb-1.5">
+                  Comm ($/sh)
+                </label>
+                <input
+                  id="bt-comm"
+                  type="number"
+                  min={0}
+                  step={0.001}
+                  value={commission}
+                  onChange={(e) => setCommission(Number(e.target.value))}
+                  className="w-full h-10 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-xs text-slate-100"
+                />
+              </div>
+            )}
             <div>
               <label htmlFor="bt-slip" className="block text-xs font-medium text-slate-400 mb-1.5">
                 Slippage (bps)
@@ -1003,7 +1043,7 @@ ${result.trades
                     <span className="inline-flex items-center gap-1.5 font-mono font-semibold text-blue-300">
                       <CandlestickChart className="w-3.5 h-3.5 text-slate-500" aria-hidden="true" />
                       <span>#{t.id} {t.symbol}</span>
-                      <span className="text-[11px] text-slate-400 font-normal">· {t.shares} sh</span>
+                      <span className="text-[11px] text-slate-400 font-normal">· {fmtQty(t.shares, t.symbol)}</span>
                     </span>
                     <span
                       className={`font-mono tabular-nums font-semibold ${
@@ -1014,7 +1054,7 @@ ${result.trades
                     </span>
                   </div>
                   <p className="font-mono tabular-nums text-[11px] text-slate-300">
-                    {t.entryDate} (${t.entryPrice.toFixed(2)}) → {t.exitDate} (${t.exitPrice.toFixed(2)})
+                    {t.entryDate} ({fmtPrice(t.entryPrice)}) → {t.exitDate} ({fmtPrice(t.exitPrice)})
                   </p>
                   <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
                     <span className="truncate">{t.exitReason}</span>
@@ -1032,7 +1072,7 @@ ${result.trades
                     <th className="py-3 px-3 font-medium">Symbol</th>
                     <th className="py-3 px-3 font-medium">Entry</th>
                     <th className="py-3 px-3 font-medium">Exit</th>
-                    <th className="py-3 px-3 text-right font-medium">Shares</th>
+                    <th className="py-3 px-3 text-right font-medium">Qty</th>
                     <th className="py-3 px-3 text-right font-medium">Net P&L</th>
                     <th className="py-3 px-3 text-right font-medium">Ret%</th>
                     <th className="py-3 px-3 text-right font-medium">R-Mult</th>
@@ -1055,12 +1095,12 @@ ${result.trades
                         </span>
                       </td>
                       <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
-                        {t.entryDate} · ${t.entryPrice.toFixed(2)}
+                        {t.entryDate} · {fmtPrice(t.entryPrice)}
                       </td>
                       <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
-                        {t.exitDate} · ${t.exitPrice.toFixed(2)}
+                        {t.exitDate} · {fmtPrice(t.exitPrice)}
                       </td>
-                      <td className="py-2.5 px-3 text-right text-slate-300">{t.shares}</td>
+                      <td className="py-2.5 px-3 text-right text-slate-300">{fmtQty(t.shares, t.symbol)}</td>
                       <td
                         className={`py-2.5 px-3 text-right font-semibold ${
                           t.netPnl >= 0 ? 'text-emerald-400' : 'text-red-400'
@@ -1101,11 +1141,11 @@ ${result.trades
                 <h2 className="text-base font-semibold text-slate-100">
                   Trade #{inspectedTrade.id} · {inspectedTrade.symbol}{' '}
                   <span className="text-xs font-mono uppercase text-slate-400">
-                    ({inspectedTrade.direction} · {inspectedTrade.shares} sh)
+                    ({inspectedTrade.direction} · {fmtQty(inspectedTrade.shares, inspectedTrade.symbol)})
                   </span>
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5 font-mono">
-                  Signal {inspectedTrade.signalDate} → Entry {inspectedTrade.entryDate} (${inspectedTrade.entryPrice.toFixed(2)}) → Exit {inspectedTrade.exitDate} (${inspectedTrade.exitPrice.toFixed(2)})
+                  Signal {inspectedTrade.signalDate} → Entry {inspectedTrade.entryDate} ({fmtPrice(inspectedTrade.entryPrice)}) → Exit {inspectedTrade.exitDate} ({fmtPrice(inspectedTrade.exitPrice)})
                 </p>
               </div>
               <button
@@ -1132,7 +1172,7 @@ ${result.trades
                 </div>
                 <div className="p-3 rounded-lg bg-[#111827] border border-slate-800">
                   <p className="text-[11px] font-sans text-slate-400">Initial Stop</p>
-                  <p className="mt-1 text-sm font-semibold text-red-400">{fmtCurrency(inspectedTrade.stopPrice)}</p>
+                  <p className="mt-1 text-sm font-semibold text-red-400">{fmtPrice(inspectedTrade.stopPrice)}</p>
                 </div>
                 <div className="p-3 rounded-lg bg-[#111827] border border-slate-800">
                   <p className="text-[11px] font-sans text-slate-400">Holding Period</p>
@@ -1148,11 +1188,13 @@ ${result.trades
 
               <div className="p-4 rounded-xl bg-[#111827] border border-slate-800">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-3 text-xs">
-                  <span className="font-medium text-slate-200">Candlestick Execution Window (1D Forward-Adjusted)</span>
+                  <span className="font-medium text-slate-200">
+                    Candlestick Execution Window ({replayTimeframe.toUpperCase()})
+                  </span>
                   <div className="flex items-center gap-4 text-[11px] font-mono">
-                    <span className="text-emerald-400">--- Entry ${inspectedTrade.entryPrice.toFixed(2)}</span>
-                    <span className="text-red-400">--- Stop ${inspectedTrade.stopPrice.toFixed(2)}</span>
-                    <span className="text-sky-400">--- Exit ${inspectedTrade.exitPrice.toFixed(2)}</span>
+                    <span className="text-emerald-400">--- Entry {fmtPrice(inspectedTrade.entryPrice)}</span>
+                    <span className="text-red-400">--- Stop {fmtPrice(inspectedTrade.stopPrice)}</span>
+                    <span className="text-sky-400">--- Exit {fmtPrice(inspectedTrade.exitPrice)}</span>
                   </div>
                 </div>
 
@@ -1174,8 +1216,8 @@ ${result.trades
                           domain={tradeReplay.domain}
                           orientation="right"
                           tick={{ fill: '#94A3B8', fontSize: 10 }}
-                          tickFormatter={(v) => `$${v}`}
-                          width={58}
+                          tickFormatter={(v) => fmtPrice(Number(v))}
+                          width={72}
                         />
                         <Tooltip
                           contentStyle={{ backgroundColor: '#0E1422', border: '1px solid #334155', fontSize: '11px', color: '#E2E8F0' }}
@@ -1184,13 +1226,15 @@ ${result.trades
                           formatter={(value: any, name?: any) => {
                             const labelName = String(name ?? '');
                             if (labelName === 'candleRange' && Array.isArray(value)) {
-                              return [`L $${value[0]} – H $${value[1]}`, 'Range'];
+                              return [`L ${fmtPrice(Number(value[0]))} – H ${fmtPrice(Number(value[1]))}`, 'Range'];
                             }
-                            return [typeof value === 'number' ? `$${value.toFixed(2)}` : value, labelName];
+                            return [typeof value === 'number' ? fmtPrice(value) : value, labelName];
                           }}
                           labelFormatter={(label, items) => {
                             const p = items?.[0]?.payload;
-                            return p ? `${p.timestamp} · O ${p.open} H ${p.high} L ${p.low} C ${p.close}` : String(label);
+                            return p
+                              ? `${p.timestamp} · O ${fmtPrice(p.open)} H ${fmtPrice(p.high)} L ${fmtPrice(p.low)} C ${fmtPrice(p.close)}`
+                              : String(label);
                           }}
                         />
                         <Bar dataKey="candleRange" shape={<TradeCandlestickShape />} isAnimationActive={false} />

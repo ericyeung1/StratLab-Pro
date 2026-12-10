@@ -1,6 +1,7 @@
 import type { AdjustmentType, OHLCVBar, Timeframe } from '../src/quant/types.ts';
+import { isCryptoSymbol, roundPrice } from '../src/quant/cryptoUtils.ts';
 
-const SAFE_TICKER_RE = /^[A-Z0-9.-]{1,10}$/;
+const SAFE_TICKER_RE = /^[A-Z0-9.-]{1,16}$/;
 
 const INTERVAL_MAP: Record<Timeframe, { interval: string; range: string }> = {
   '1d': { interval: '1d', range: '5y' },
@@ -11,12 +12,16 @@ const INTERVAL_MAP: Record<Timeframe, { interval: string; range: string }> = {
   '1m': { interval: '1m', range: '5d' },
 };
 
-function aggregateTo4h(hourlyBars: OHLCVBar[]): OHLCVBar[] {
+function aggregateTo4h(hourlyBars: OHLCVBar[], isCrypto = false): OHLCVBar[] {
   const buckets = new Map<string, OHLCVBar[]>();
   for (const bar of hourlyBars) {
     const day = bar.timestamp.slice(0, 10);
-    const hour = Number(bar.timestamp.slice(11, 13)) || 9;
-    const slot = hour < 13 ? '09:30:00' : '13:30:00';
+    const hour = Number(bar.timestamp.slice(11, 13)) || 0;
+    const slot = isCrypto
+      ? `${String(Math.floor(hour / 4) * 4).padStart(2, '0')}:00:00`
+      : hour < 13
+        ? '09:30:00'
+        : '13:30:00';
     const key = `${day}T${slot}`;
     const list = buckets.get(key) ?? [];
     list.push(bar);
@@ -135,10 +140,10 @@ export async function fetchYahooHistoricalBars(
       const iso = d.toISOString();
       const tsStr = timeframe === '1d' ? iso.slice(0, 10) : iso.slice(0, 19);
 
-      const adjO = Number((o * ratio).toFixed(2));
-      const adjH = Number((Math.max(h, o, c) * ratio).toFixed(2));
-      const adjL = Number((Math.min(l, o, c) * ratio).toFixed(2));
-      const adjCloseVal = Number((c * ratio).toFixed(2));
+      const adjO = roundPrice(o * ratio);
+      const adjH = roundPrice(Math.max(h, o, c) * ratio);
+      const adjL = roundPrice(Math.min(l, o, c) * ratio);
+      const adjCloseVal = roundPrice(c * ratio);
 
       bars.push({
         timestamp: tsStr,
@@ -150,7 +155,7 @@ export async function fetchYahooHistoricalBars(
       });
     }
 
-    const finalBars = timeframe === '4h' ? aggregateTo4h(bars) : bars;
+    const finalBars = timeframe === '4h' ? aggregateTo4h(bars, isCryptoSymbol(upper)) : bars;
     if (finalBars.length < 5) {
       return {
         ok: false,

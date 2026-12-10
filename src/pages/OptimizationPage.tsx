@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Grid3x3, AlertTriangle, Save, CheckCircle2 } from 'lucide-react';
 import { apiFetch, fmtSignedCurrency } from '../lib/api';
 import { MultiSymbolSelector } from '../components/SymbolSelector';
+import { hasAnyCryptoSymbol } from '../quant/cryptoUtils';
 import type { OptimizationCell, OptimizationResult } from '../quant/types';
 
 const PARAM_OPTIONS = [
@@ -34,11 +35,16 @@ export function OptimizationPage() {
   const [optResult, setOptResult] = useState<OptimizationResult | null>(null);
   const [selectedCell, setSelectedCell] = useState<OptimizationCell | null>(null);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [startDate, setStartDate] = useState('2021-01-04');
+  const [endDate, setEndDate] = useState('2025-11-30');
+  const [commission, setCommission] = useState(0.005);
+  const [commissionBps, setCommissionBps] = useState(10);
+  const [slippageBps, setSlippageBps] = useState(5);
 
   const strategiesQuery = useQuery({
     queryKey: ['strategies'],
     queryFn: () =>
-      apiFetch<{ strategies: Array<{ id: number; name: string; universe: string[]; latest_yaml: string }> }>(
+      apiFetch<{ strategies: Array<{ id: number; name: string; universe: string[]; timeframe?: string; latest_yaml: string }> }>(
         '/api/strategies'
       ),
   });
@@ -48,8 +54,19 @@ export function OptimizationPage() {
   useEffect(() => {
     if (activeStrategy?.universe?.length) {
       setSelectedSymbols(activeStrategy.universe);
+      const isCrypto = hasAnyCryptoSymbol(activeStrategy.universe);
+      setSlippageBps(isCrypto ? 10 : 5);
+      if (activeStrategy.timeframe === '4h') {
+        setStartDate('2025-10-01');
+        setEndDate('2026-12-01');
+      } else {
+        setStartDate('2021-01-04');
+        setEndDate('2025-11-30');
+      }
     }
   }, [activeStrategy?.id]);
+
+  const hasCrypto = hasAnyCryptoSymbol(selectedSymbols);
 
   const runOptMutation = useMutation({
     mutationFn: () => {
@@ -58,16 +75,19 @@ export function OptimizationPage() {
       if (xVals.length < 2 || yVals.length < 2) {
         throw new Error('Provide at least 2 numeric values for both X and Y parameter ranges.');
       }
+      const syms = selectedSymbols.length > 0 ? selectedSymbols : activeStrategy?.universe ?? ['SOXL', 'QQQ'];
+      const cryptoRun = hasAnyCryptoSymbol(syms);
       return apiFetch<{ id: number; result: OptimizationResult }>('/api/optimizations', {
         method: 'POST',
         body: JSON.stringify({
           strategyId: activeStrategy?.id ?? strategyId,
-          symbols: selectedSymbols.length > 0 ? selectedSymbols : activeStrategy?.universe ?? ['SOXL', 'QQQ'],
-          startDate: '2021-01-04',
-          endDate: '2025-11-30',
+          symbols: syms,
+          startDate,
+          endDate,
           initialCapital: 25000,
-          commissionPerShare: 0.005,
-          slippageBps: 5,
+          commissionPerShare: cryptoRun ? 0 : commission,
+          commissionBps: cryptoRun ? commissionBps : undefined,
+          slippageBps,
           paramXName: paramX,
           xValues: xVals,
           paramYName: paramY,
@@ -262,6 +282,68 @@ export function OptimizationPage() {
                 className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-xs text-slate-100"
               />
             </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+          <div>
+            <label htmlFor="opt-start" className="block text-slate-400 mb-1">Dev Start Date</label>
+            <input
+              id="opt-start"
+              type="date"
+              value={startDate}
+              onChange={(e) => setStartDate(e.target.value)}
+              className="w-full h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+            />
+          </div>
+          <div>
+            <label htmlFor="opt-end" className="block text-slate-400 mb-1">Dev End Date</label>
+            <input
+              id="opt-end"
+              type="date"
+              value={endDate}
+              onChange={(e) => setEndDate(e.target.value)}
+              className="w-full h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+            />
+          </div>
+          <div>
+            <label htmlFor="opt-fee" className="block text-slate-400 mb-1">
+              {hasCrypto ? 'Exchange Fee (bps)' : 'Comm ($/sh)'}
+            </label>
+            {hasCrypto ? (
+              <input
+                id="opt-fee"
+                type="number"
+                step={1}
+                min={0}
+                max={100}
+                value={commissionBps}
+                onChange={(e) => setCommissionBps(Number(e.target.value) || 0)}
+                className="w-full h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+              />
+            ) : (
+              <input
+                id="opt-fee"
+                type="number"
+                step={0.001}
+                min={0}
+                value={commission}
+                onChange={(e) => setCommission(Number(e.target.value) || 0)}
+                className="w-full h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+              />
+            )}
+          </div>
+          <div>
+            <label htmlFor="opt-slip" className="block text-slate-400 mb-1">Slippage (bps)</label>
+            <input
+              id="opt-slip"
+              type="number"
+              min={0}
+              max={100}
+              value={slippageBps}
+              onChange={(e) => setSlippageBps(Number(e.target.value) || 0)}
+              className="w-full h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+            />
           </div>
         </div>
 

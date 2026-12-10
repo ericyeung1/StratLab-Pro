@@ -13,6 +13,7 @@ import {
 } from 'recharts';
 import { Layers, Play, CheckCircle2, AlertTriangle, ShieldCheck } from 'lucide-react';
 import { apiFetch, fmtCurrency, fmtPct } from '../lib/api';
+import { hasAnyCryptoSymbol, isCryptoUniverse } from '../quant/cryptoUtils';
 import type { PortfolioBlendResult } from '../quant/types';
 
 interface StrategyOption {
@@ -31,6 +32,7 @@ export function PortfolioPage() {
   const [endDate, setEndDate] = useState('2026-11-30');
   const [initialCapital, setInitialCapital] = useState(50000);
   const [commission, setCommission] = useState(0.005);
+  const [commissionBps, setCommissionBps] = useState(10);
   const [slippageBps, setSlippageBps] = useState(5);
   const [applyMarketRegimeGate, setApplyMarketRegimeGate] = useState(true);
   const [marketRegimeSma, setMarketRegimeSma] = useState(200);
@@ -49,6 +51,7 @@ export function PortfolioPage() {
       endDate: string;
       initialCapital: number;
       commissionPerShare: number;
+      commissionBps?: number;
       slippageBps: number;
       applyMarketRegimeGate: boolean;
       marketRegimeSma: number;
@@ -127,7 +130,33 @@ export function PortfolioPage() {
     const weights = found.length === 4 ? [35, 25, 20, 20] : found.map(() => Math.round(100 / found.length));
     const next = found.map((s, idx) => ({ strategyId: s.id, weightPct: weights[idx] }));
     setSelectedAllocations(next);
+    setSlippageBps(5);
   };
+
+  const applyCryptoBlendPreset = () => {
+    const keys = ['crypto_btc_donchian_trend_v1', 'crypto_alt_rs_leader_v1', 'crypto_oversold_flush_reversion_v1'];
+    const found = keys
+      .map((k) => strategies.find((s) => s.strategy_key === k))
+      .filter(Boolean) as StrategyOption[];
+    if (found.length < 2) return;
+    const weights = found.length === 3 ? [40, 35, 25] : found.map(() => Math.round(100 / found.length));
+    const next = found.map((s, idx) => ({ strategyId: s.id, weightPct: weights[idx] }));
+    setSelectedAllocations(next);
+    setSlippageBps(10);
+  };
+
+  const selectedUniverse = useMemo(() => {
+    const syms: string[] = [];
+    for (const a of selectedAllocations) {
+      const st = strategies.find((s) => s.id === a.strategyId);
+      if (st?.universe) syms.push(...st.universe);
+    }
+    return syms;
+  }, [selectedAllocations, strategies]);
+
+  const hasCrypto = hasAnyCryptoSymbol(selectedUniverse);
+  const allCrypto = isCryptoUniverse(selectedUniverse);
+  const benchLabel = allCrypto ? 'BTC-USD' : 'SPY';
 
   const totalRawWeight = selectedAllocations.reduce((s, a) => s + a.weightPct, 0);
   const result = combineMutation.data?.result;
@@ -165,7 +194,8 @@ export function PortfolioPage() {
       startDate,
       endDate,
       initialCapital,
-      commissionPerShare: commission,
+      commissionPerShare: hasCrypto ? 0 : commission,
+      commissionBps: hasCrypto ? commissionBps : undefined,
       slippageBps,
       applyMarketRegimeGate,
       marketRegimeSma,
@@ -181,17 +211,24 @@ export function PortfolioPage() {
             Multi-Strategy Portfolio Combiner
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Blend uncorrelated breakout, trend, and mean-reversion strategies into a unified equity curve with optional SPY regime filtering and partial scale-out runner management.
+            Blend uncorrelated breakout, trend, and mean-reversion strategies across equities or 24/7 crypto with optional regime filtering and scale-out runner management.
           </p>
         </div>
 
-        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={applyUncorrelatedPreset}
             className="h-9 px-3.5 rounded-lg bg-[#111827] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 cursor-pointer whitespace-nowrap"
           >
-            Famous 4-Strategy Blend
+            Equity 4-Strategy Blend
+          </button>
+          <button
+            type="button"
+            onClick={applyCryptoBlendPreset}
+            className="h-9 px-3.5 rounded-lg bg-[#111827] hover:bg-slate-800 border border-amber-700/60 text-xs font-medium text-amber-200 cursor-pointer whitespace-nowrap"
+          >
+            Crypto 3-Strategy Blend
           </button>
           <button
             type="button"
@@ -312,6 +349,33 @@ export function PortfolioPage() {
               />
             </div>
             <div>
+              <label htmlFor="pf-fee" className="block text-slate-400 mb-1">
+                {hasCrypto ? 'Exchange Fee (bps)' : 'Comm ($/sh)'}
+              </label>
+              {hasCrypto ? (
+                <input
+                  id="pf-fee"
+                  type="number"
+                  step={1}
+                  min={0}
+                  max={100}
+                  value={commissionBps}
+                  onChange={(e) => setCommissionBps(Number(e.target.value) || 0)}
+                  className="w-full h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+                />
+              ) : (
+                <input
+                  id="pf-fee"
+                  type="number"
+                  step={0.001}
+                  min={0}
+                  value={commission}
+                  onChange={(e) => setCommission(Number(e.target.value) || 0)}
+                  className="w-full h-9 px-2.5 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+                />
+              )}
+            </div>
+            <div className="sm:col-span-2">
               <label htmlFor="pf-slip" className="block text-slate-400 mb-1">Slippage (bps)</label>
               <input
                 id="pf-slip"
@@ -333,8 +397,12 @@ export function PortfolioPage() {
                   className="mt-0.5 accent-blue-500"
                 />
                 <span>
-                  <span className="font-medium text-slate-100 block">Broad-Market Regime Filter (SPY Gate)</span>
-                  <span className="text-slate-400">Block new long entries whenever SPY closes below its SMA</span>
+                  <span className="font-medium text-slate-100 block">
+                    Broad-Market Regime Filter ({benchLabel} Gate)
+                  </span>
+                  <span className="text-slate-400">
+                    Block new long entries whenever {benchLabel} closes below its SMA
+                  </span>
                 </span>
               </label>
               <select
@@ -430,7 +498,7 @@ export function PortfolioPage() {
               <div className="flex items-center gap-2">
                 <Layers className="w-4 h-4 text-blue-400" />
                 <h2 className="text-sm font-semibold text-slate-100">
-                  Blended Portfolio Equity vs. Component Strategies & SPY
+                  Blended Portfolio Equity vs. Component Strategies & {benchLabel}
                 </h2>
               </div>
               <span className="text-xs text-slate-400">
@@ -473,7 +541,7 @@ export function PortfolioPage() {
                   <Line
                     type="monotone"
                     dataKey="benchmarkEquity"
-                    name="SPY Buy & Hold"
+                    name={`${benchLabel} Buy & Hold`}
                     stroke="#64748B"
                     strokeDasharray="4 4"
                     strokeWidth={1.5}
@@ -536,7 +604,7 @@ export function PortfolioPage() {
                 <h2 className="text-sm font-semibold text-slate-100">Component Strategy Breakdown</h2>
                 <span className="text-xs text-slate-400 inline-flex items-center gap-1.5">
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>{applyMarketRegimeGate ? `SPY > ${marketRegimeSma} SMA active` : 'Unfiltered regime'}</span>
+                  <span>{applyMarketRegimeGate ? `${benchLabel} > ${marketRegimeSma} SMA active` : 'Unfiltered regime'}</span>
                 </span>
               </div>
               <div className="overflow-x-auto">

@@ -1,3 +1,4 @@
+import { isCryptoSymbol, roundIndicator } from './cryptoUtils.ts';
 import type { AdjustmentType, DataQualityReport, IndicatorSeries, OHLCVBar, Timeframe } from './types.ts';
 
 export function computeSMA(values: number[], period: number): (number | null)[] {
@@ -7,7 +8,7 @@ export function computeSMA(values: number[], period: number): (number | null)[] 
   for (let i = 0; i < values.length; i++) {
     sum += values[i];
     if (i >= period) sum -= values[i - period];
-    if (i >= period - 1) result[i] = Number((sum / period).toFixed(4));
+    if (i >= period - 1) result[i] = roundIndicator(sum / period);
   }
   return result;
 }
@@ -19,10 +20,10 @@ export function computeEMA(values: number[], period: number): (number | null)[] 
   let sum = 0;
   for (let i = 0; i < period; i++) sum += values[i];
   let prev = sum / period;
-  result[period - 1] = Number(prev.toFixed(4));
+  result[period - 1] = roundIndicator(prev);
   for (let i = period; i < values.length; i++) {
     prev = values[i] * k + prev * (1 - k);
-    result[i] = Number(prev.toFixed(4));
+    result[i] = roundIndicator(prev);
   }
   return result;
 }
@@ -129,7 +130,7 @@ export function computeMACD(
 
   for (let i = 0; i < closes.length; i++) {
     if (emaFast[i] !== null && emaSlow[i] !== null) {
-      const val = Number((emaFast[i]! - emaSlow[i]!).toFixed(4));
+      const val = roundIndicator(emaFast[i]! - emaSlow[i]!);
       line[i] = val;
       validLineValues.push(val);
       validIndices.push(i);
@@ -145,7 +146,7 @@ export function computeMACD(
     const sigVal = signalEma[idx];
     if (sigVal !== null && line[barIdx] !== null) {
       sigArr[barIdx] = sigVal;
-      histArr[barIdx] = Number((line[barIdx]! - sigVal).toFixed(4));
+      histArr[barIdx] = roundIndicator(line[barIdx]! - sigVal);
     }
   }
 
@@ -166,10 +167,10 @@ export function computeATR(bars: OHLCVBar[], period = 14): (number | null)[] {
     trs.push(tr);
   }
   let atr = trs.slice(1, period + 1).reduce((a, b) => a + b, 0) / period;
-  result[period] = Number(atr.toFixed(4));
+  result[period] = roundIndicator(atr);
   for (let i = period + 1; i < bars.length; i++) {
     atr = (atr * (period - 1) + trs[i]) / period;
-    result[i] = Number(atr.toFixed(4));
+    result[i] = roundIndicator(atr);
   }
   return result;
 }
@@ -195,8 +196,8 @@ export function computeBollingerBands(
       sqSum += diff * diff;
     }
     const sd = Math.sqrt(sqSum / period);
-    upper[i] = Number((mean + stdDevMult * sd).toFixed(4));
-    lower[i] = Number((mean - stdDevMult * sd).toFixed(4));
+    upper[i] = roundIndicator(mean + stdDevMult * sd);
+    lower[i] = roundIndicator(mean - stdDevMult * sd);
   }
 
   return { upper, mid, lower };
@@ -216,8 +217,8 @@ export function computeDonchian(
       if (bars[j].high > maxH) maxH = bars[j].high;
       if (bars[j].low < minL) minL = bars[j].low;
     }
-    high[i] = Number(maxH.toFixed(4));
-    low[i] = Number(minL.toFixed(4));
+    high[i] = roundIndicator(maxH);
+    low[i] = roundIndicator(minL);
   }
   return { high, low };
 }
@@ -233,7 +234,7 @@ export function computeRollingVWAP(bars: OHLCVBar[], window = 20): (number | nul
       pv += typical * bars[j].volume;
       vol += bars[j].volume;
     }
-    out[i] = vol > 0 ? Number((pv / vol).toFixed(4)) : bars[i].close;
+    out[i] = vol > 0 ? roundIndicator(pv / vol) : bars[i].close;
   }
   return out;
 }
@@ -349,8 +350,28 @@ export function computeRelativeStrengthSeries(
   const out: (number | null)[] = new Array(bars.length).fill(null);
   if (bars.length < 64 || benchmarkBars.length < 64) return out;
 
+  const benchDates = benchmarkBars.map((b) => b.timestamp.slice(0, 10));
   const benchByDate = new Map<string, number>();
-  benchmarkBars.forEach((b, idx) => benchByDate.set(b.timestamp.slice(0, 10), idx));
+  benchDates.forEach((dt, idx) => benchByDate.set(dt, idx));
+
+  // Strictly non-lookahead lookup: exact date match or latest benchmark bar on or before date d
+  const findBenchIdxOnOrBefore = (d: string): number | undefined => {
+    const exact = benchByDate.get(d);
+    if (exact !== undefined) return exact;
+    let lo = 0;
+    let hi = benchDates.length - 1;
+    let best = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (benchDates[mid] <= d) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return best >= 0 ? best : undefined;
+  };
 
   const weightedRet = (arr: OHLCVBar[], idx: number): number | null => {
     if (idx < 63) return null;
@@ -364,7 +385,7 @@ export function computeRelativeStrengthSeries(
 
   for (let i = 63; i < bars.length; i++) {
     const d = bars[i].timestamp.slice(0, 10);
-    const bIdx = benchByDate.get(d);
+    const bIdx = findBenchIdxOnOrBefore(d);
     if (bIdx === undefined || bIdx < 63) continue;
     const symScore = weightedRet(bars, i);
     const benchScore = weightedRet(benchmarkBars, bIdx);
@@ -437,9 +458,10 @@ export function validateOHLCVBars(
       const prev = new Date(sorted[i - 1].timestamp).getTime();
       const curr = new Date(b.timestamp).getTime();
       const dayGap = Math.round((curr - prev) / 86_400_000);
-      // Allow weekends (3 days) and 3-day holiday weekends (4 days)
-      if (dayGap > 4) {
-        missingBars += Math.max(0, dayGap - 4);
+      // Crypto trades 24/7 (max expected gap = 1 day); equities allow weekends/3-day holidays (max = 4 days)
+      const maxAllowedGap = isCryptoSymbol(symbol) ? 1 : 4;
+      if (dayGap > maxAllowedGap) {
+        missingBars += Math.max(0, dayGap - maxAllowedGap);
       }
     }
   }

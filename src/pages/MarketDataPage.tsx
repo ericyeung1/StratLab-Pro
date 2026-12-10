@@ -21,9 +21,16 @@ import {
   AlertTriangle,
   CheckCircle2,
 } from 'lucide-react';
-import { apiFetch, classifyDataSource, downloadTextFile, fmtCurrency } from '../lib/api';
+import {
+  apiFetch,
+  classifyDataSource,
+  downloadTextFile,
+  fmtCompactVol,
+  fmtPrice,
+} from '../lib/api';
 import { SingleSymbolPicker } from '../components/SymbolSelector';
 import { POPULAR_SYMBOL_CATALOG } from '../lib/symbolCatalog';
+import { isCryptoSymbol, roundPrice } from '../quant/cryptoUtils';
 import type { AdjustmentType, DataQualityReport, Timeframe } from '../quant/types';
 
 interface SymbolRow {
@@ -72,7 +79,7 @@ function CandlestickShape(props: any) {
   const { x, y, width, height, payload } = props;
   if (!payload || typeof y !== 'number' || typeof height !== 'number') return null;
   const { open, close, high, low } = payload;
-  const range = Math.max(0.0001, high - low);
+  const range = Math.max(1e-9, high - low);
   const pxPerDollar = height / range;
   const openY = y + (high - open) * pxPerDollar;
   const closeY = y + (high - close) * pxPerDollar;
@@ -129,7 +136,7 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
   // Add symbol form
   const [newTicker, setNewTicker] = useState('');
   const [newName, setNewName] = useState('');
-  const [newClass, setNewClass] = useState<'Equity' | 'Index ETF' | 'Leveraged ETF' | 'Sector ETF'>('Equity');
+  const [newClass, setNewClass] = useState<'Equity' | 'Index ETF' | 'Leveraged ETF' | 'Sector ETF' | 'Crypto'>('Equity');
   const [newLeverage, setNewLeverage] = useState(1);
 
   // CSV Import modal
@@ -192,7 +199,7 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
   });
 
   const syncMutation = useMutation({
-    mutationFn: (provider: 'moomoo' | 'yahoo') =>
+    mutationFn: (provider: 'moomoo' | 'yahoo' | 'crypto') =>
       apiFetch<{
         quality: DataQualityReport;
         providerLabel?: string;
@@ -210,7 +217,7 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
     onSuccess: (res, provider) => {
       const sourceText =
         res.providerLabel ||
-        (provider === 'moomoo' ? 'MoomooProvider' : 'Yahoo Finance');
+        (provider === 'crypto' ? 'Crypto Spot' : provider === 'moomoo' ? 'MoomooProvider' : 'Yahoo Finance');
       const note = res.fallbackNote ? ` (${res.fallbackNote})` : '';
       setStatusMessage({
         ok: true,
@@ -283,8 +290,8 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
       if (c.low < min) min = c.low;
       if (c.high > max) max = c.high;
     }
-    const pad = (max - min) * 0.08 || 1;
-    return [Number((min - pad).toFixed(2)), Number((max + pad).toFixed(2))];
+    const pad = (max - min) * 0.08 || Math.max(min * 0.02, 1e-6);
+    return [Math.max(0, roundPrice(min - pad)), roundPrice(max + pad)];
   }, [chartData]);
 
   const handleExportCsv = async () => {
@@ -300,6 +307,7 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
 
   const symbols = symbolsQuery.data?.symbols ?? [];
   const selectedMeta = symbols.find((s) => s.symbol === selectedSymbol) ?? null;
+  const selectedIsCrypto = selectedMeta?.asset_class === 'Crypto' || isCryptoSymbol(selectedSymbol);
   const activeSource = classifyDataSource(candlesQuery.data?.dataset?.provider ?? selectedMeta?.provider);
   const quality = candlesQuery.data?.quality;
   const latestBar = chartData[chartData.length - 1];
@@ -324,15 +332,27 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
         </div>
 
         <div className="flex flex-wrap lg:flex-nowrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            disabled={syncMutation.isPending}
-            onClick={() => syncMutation.mutate('moomoo')}
-            className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${syncMutation.isPending ? 'animate-spin' : ''}`} />
-            <span>Refresh from Moomoo</span>
-          </button>
+          {selectedIsCrypto ? (
+            <button
+              type="button"
+              disabled={syncMutation.isPending}
+              onClick={() => syncMutation.mutate('crypto')}
+              className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncMutation.isPending ? 'animate-spin' : ''}`} />
+              <span>Crypto Live Sync (24/7)</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={syncMutation.isPending}
+              onClick={() => syncMutation.mutate('moomoo')}
+              className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncMutation.isPending ? 'animate-spin' : ''}`} />
+              <span>Refresh from Moomoo</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={syncMutation.isPending}
@@ -431,7 +451,7 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
               }}
             />
             <div className="flex flex-wrap gap-1.5">
-              {['NVDA', 'TQQQ', 'AAPL', 'AMD', 'MSFT', 'IWM', 'SMH', 'PLTR']
+              {['BTC-USD', 'ETH-USD', 'SOL-USD', 'DOGE-USD', 'NVDA', 'TQQQ', 'AAPL', 'AMD', 'MSFT', 'IWM', 'SMH', 'PLTR']
                 .filter((t) => !symbols.some((s) => s.symbol === t))
                 .slice(0, 6)
                 .map((ticker) => {
@@ -565,8 +585,14 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
                 type="text"
                 required
                 value={newTicker}
-                onChange={(e) => setNewTicker(e.target.value.toUpperCase())}
-                placeholder="e.g. NVDA"
+                onChange={(e) => {
+                  const val = e.target.value.toUpperCase();
+                  setNewTicker(val);
+                  if (isCryptoSymbol(val)) {
+                    setNewClass('Crypto');
+                  }
+                }}
+                placeholder="e.g. BTC-USD, PEPE-USD, NVDA"
                 className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
@@ -579,7 +605,7 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
                 type="text"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
-                placeholder="NVIDIA Corporation"
+                placeholder="Bitcoin Spot or NVIDIA Corp"
                 className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
               />
             </div>
@@ -595,6 +621,7 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
                   className="w-full h-10 px-2 rounded-lg bg-[#0B0F17] border border-slate-700 text-xs text-slate-100"
                 >
                   <option value="Equity">Equity</option>
+                  <option value="Crypto">Crypto (24/7 Spot)</option>
                   <option value="Index ETF">Index ETF</option>
                   <option value="Leveraged ETF">Leveraged ETF</option>
                   <option value="Sector ETF">Sector ETF</option>
@@ -655,7 +682,7 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
               <span className="font-mono text-lg font-semibold text-slate-50 mr-1">{selectedSymbol}</span>
               {latestBar && (
                 <span className="font-mono tabular-nums text-sm text-slate-300 mr-1">
-                  {fmtCurrency(latestBar.close)}
+                  {fmtPrice(latestBar.close)}
                 </span>
               )}
               {typeof selectedMeta?.rs_rating === 'number' && (
@@ -668,7 +695,7 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
                         : 'text-slate-400'
                   }`}
                 >
-                  · RS {selectedMeta.rs_rating} vs SPY
+                  · RS {selectedMeta.rs_rating} vs {selectedIsCrypto ? 'BTC' : 'SPY'}
                 </span>
               )}
               <span className={`text-xs font-medium mr-2 ${activeSource.toneClass}`}>
@@ -730,10 +757,14 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
               <button
                 type="button"
                 disabled={syncMutation.isPending}
-                onClick={() => syncMutation.mutate('yahoo')}
+                onClick={() => syncMutation.mutate(selectedIsCrypto ? 'crypto' : 'yahoo')}
                 className="text-xs font-medium text-emerald-300 hover:text-emerald-200 underline underline-offset-2 cursor-pointer whitespace-nowrap self-start sm:self-auto"
               >
-                {syncMutation.isPending ? 'Syncing...' : 'Sync Live Yahoo Now'}
+                {syncMutation.isPending
+                  ? 'Syncing...'
+                  : selectedIsCrypto
+                    ? 'Sync Live 24/7 Crypto Now'
+                    : 'Sync Live Yahoo Now'}
               </button>
             </div>
           )}
@@ -774,8 +805,8 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
                     domain={priceDomain}
                     orientation="right"
                     tick={{ fill: '#94A3B8', fontSize: 11 }}
-                    tickFormatter={(v) => `$${v}`}
-                    width={58}
+                    tickFormatter={(v) => fmtPrice(Number(v))}
+                    width={72}
                   />
                   <Tooltip
                     contentStyle={{
@@ -790,14 +821,14 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
                     formatter={(value: any, name?: any) => {
                       const labelName = String(name ?? '');
                       if (labelName === 'candleRange' && Array.isArray(value)) {
-                        return [`L $${value[0]} – H $${value[1]}`, 'Range'];
+                        return [`L ${fmtPrice(Number(value[0]))} – H ${fmtPrice(Number(value[1]))}`, 'Range'];
                       }
-                      return [typeof value === 'number' ? `$${value.toFixed(2)}` : value, labelName];
+                      return [typeof value === 'number' ? fmtPrice(value) : value, labelName];
                     }}
                     labelFormatter={(label, items) => {
                       const p = items?.[0]?.payload;
                       return p
-                        ? `${p.timestamp} · O ${p.open} H ${p.high} L ${p.low} C ${p.close}`
+                        ? `${p.timestamp} · O ${fmtPrice(p.open)} H ${fmtPrice(p.high)} L ${fmtPrice(p.low)} C ${fmtPrice(p.close)}`
                         : String(label);
                     }}
                   />
@@ -822,8 +853,8 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
                     <YAxis
                       orientation="right"
                       tick={{ fill: '#64748B', fontSize: 10 }}
-                      tickFormatter={(v) => `${(v / 1_000_000).toFixed(0)}M`}
-                      width={58}
+                      tickFormatter={(v) => fmtCompactVol(Number(v))}
+                      width={72}
                     />
                     <Tooltip
                       contentStyle={{ backgroundColor: '#0E1422', border: '1px solid #334155', fontSize: '11px' }}
@@ -919,49 +950,66 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
                   ))}
                 </div>
               </div>
-              <div>
-                <h3 className="text-sm font-semibold text-slate-100">Earnings Gap Guard ({selectedSymbol})</h3>
-                <p className="mt-1 text-xs text-slate-400">
-                  Track upcoming earnings dates to flag overnight gap risk in the Daily Scanner.
-                </p>
-                <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-                  <input
-                    type="date"
-                    aria-label={`Earnings date for ${selectedSymbol}`}
-                    value={earnDate}
-                    onChange={(e) => setEarnDate(e.target.value)}
-                    className="h-8 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
-                  />
-                  <select
-                    aria-label={`Earnings timing for ${selectedSymbol}`}
-                    value={earnTiming}
-                    onChange={(e) => setEarnTiming(e.target.value as 'BMO' | 'AMC' | 'TBD')}
-                    className="h-8 px-2 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
-                  >
-                    <option value="AMC">AMC</option>
-                    <option value="BMO">BMO</option>
-                    <option value="TBD">TBD</option>
-                  </select>
-                  <button
-                    type="button"
-                    disabled={!earnDate || saveEarningsMutation.isPending}
-                    onClick={() => saveEarningsMutation.mutate()}
-                    className="h-8 px-3 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium cursor-pointer whitespace-nowrap"
-                  >
-                    Save
-                  </button>
-                  {selectedMeta?.earnings_date && (
+              {selectedIsCrypto ? (
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-100">24/7 Crypto Market Profile ({selectedSymbol})</h3>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Trades continuously 365 days/year with UTC daily & 4H candle closes. Corporate earnings gap guards do not apply.
+                  </p>
+                  <dl className="mt-3 grid grid-cols-2 gap-y-1.5 text-xs">
+                    <dt className="text-slate-400">Calendar</dt>
+                    <dd className="font-mono text-emerald-400 text-right">24/7 · 365d/yr</dd>
+                    <dt className="text-slate-400">Benchmark / RS</dt>
+                    <dd className="font-mono text-slate-200 text-right">BTC-USD</dd>
+                    <dt className="text-slate-400">Sizing & Fees</dt>
+                    <dd className="font-mono text-slate-200 text-right">Fractional · bps notional</dd>
+                  </dl>
+                </div>
+              ) : (
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-100">Earnings Gap Guard ({selectedSymbol})</h3>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Track upcoming earnings dates to flag overnight gap risk in the Daily Scanner.
+                  </p>
+                  <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+                    <input
+                      type="date"
+                      aria-label={`Earnings date for ${selectedSymbol}`}
+                      value={earnDate}
+                      onChange={(e) => setEarnDate(e.target.value)}
+                      className="h-8 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+                    />
+                    <select
+                      aria-label={`Earnings timing for ${selectedSymbol}`}
+                      value={earnTiming}
+                      onChange={(e) => setEarnTiming(e.target.value as 'BMO' | 'AMC' | 'TBD')}
+                      className="h-8 px-2 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100"
+                    >
+                      <option value="AMC">AMC</option>
+                      <option value="BMO">BMO</option>
+                      <option value="TBD">TBD</option>
+                    </select>
                     <button
                       type="button"
-                      disabled={clearEarningsMutation.isPending}
-                      onClick={() => clearEarningsMutation.mutate()}
-                      className="h-8 px-2.5 rounded border border-slate-700 hover:bg-slate-800 text-slate-300 cursor-pointer whitespace-nowrap"
+                      disabled={!earnDate || saveEarningsMutation.isPending}
+                      onClick={() => saveEarningsMutation.mutate()}
+                      className="h-8 px-3 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium cursor-pointer whitespace-nowrap"
                     >
-                      Clear
+                      Save
                     </button>
-                  )}
+                    {selectedMeta?.earnings_date && (
+                      <button
+                        type="button"
+                        disabled={clearEarningsMutation.isPending}
+                        onClick={() => clearEarningsMutation.mutate()}
+                        className="h-8 px-2.5 rounded border border-slate-700 hover:bg-slate-800 text-slate-300 cursor-pointer whitespace-nowrap"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
           )}
         </div>

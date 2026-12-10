@@ -11,8 +11,9 @@ import {
   ReferenceLine,
 } from 'recharts';
 import { Plus, Upload, Download, Trash2, CheckCircle2, AlertCircle, Search } from 'lucide-react';
-import { apiFetch, csvCell, downloadTextFile, fmtCurrency, fmtPct, fmtSignedCurrency } from '../lib/api';
+import { apiFetch, csvCell, downloadTextFile, fmtCurrency, fmtPct, fmtPrice, fmtQty, fmtSignedCurrency } from '../lib/api';
 import { SingleSymbolPicker } from '../components/SymbolSelector';
+import { isCryptoSymbol } from '../quant/cryptoUtils';
 
 interface JournalTrade {
   id: number;
@@ -497,35 +498,39 @@ export function TradeJournalPage() {
             </div>
             <div>
               <label htmlFor="jt-pe" className="block text-slate-400 mb-1">Planned Entry ($)</label>
-              <input id="jt-pe" type="number" step={0.01} required value={plannedEntry} onChange={(e) => setPlannedEntry(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
+              <input id="jt-pe" type="number" step="any" required value={plannedEntry} onChange={(e) => setPlannedEntry(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
             </div>
             <div>
               <label htmlFor="jt-ae" className="block text-slate-400 mb-1">Actual Entry ($)</label>
-              <input id="jt-ae" type="number" step={0.01} required value={actualEntry} onChange={(e) => setActualEntry(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
+              <input id="jt-ae" type="number" step="any" required value={actualEntry} onChange={(e) => setActualEntry(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
             </div>
             <div>
               <label htmlFor="jt-px" className="block text-slate-400 mb-1">Planned Exit ($)</label>
-              <input id="jt-px" type="number" step={0.01} value={plannedExit} onChange={(e) => setPlannedExit(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
+              <input id="jt-px" type="number" step="any" value={plannedExit} onChange={(e) => setPlannedExit(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
             </div>
             <div>
               <label htmlFor="jt-ax" className="block text-slate-400 mb-1">Actual Exit ($)</label>
-              <input id="jt-ax" type="number" step={0.01} value={actualExit} onChange={(e) => setActualExit(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
+              <input id="jt-ax" type="number" step="any" value={actualExit} onChange={(e) => setActualExit(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
             </div>
             <div>
-              <label htmlFor="jt-pq" className="block text-slate-400 mb-1">Planned Shares</label>
-              <input id="jt-pq" type="number" required value={plannedQty} onChange={(e) => setPlannedQty(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
+              <label htmlFor="jt-pq" className="block text-slate-400 mb-1">
+                {isCryptoSymbol(symbol) ? 'Planned Units' : 'Planned Shares'}
+              </label>
+              <input id="jt-pq" type="number" step="any" min={0.000001} required value={plannedQty} onChange={(e) => setPlannedQty(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
             </div>
             <div>
-              <label htmlFor="jt-aq" className="block text-slate-400 mb-1">Actual Shares</label>
-              <input id="jt-aq" type="number" required value={actualQty} onChange={(e) => setActualQty(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
+              <label htmlFor="jt-aq" className="block text-slate-400 mb-1">
+                {isCryptoSymbol(symbol) ? 'Actual Units' : 'Actual Shares'}
+              </label>
+              <input id="jt-aq" type="number" step="any" min={0.000001} required value={actualQty} onChange={(e) => setActualQty(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
             </div>
             <div>
               <label htmlFor="jt-stop" className="block text-slate-400 mb-1">Stop Loss ($)</label>
-              <input id="jt-stop" type="number" step={0.01} required value={stopPrice} onChange={(e) => setStopPrice(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
+              <input id="jt-stop" type="number" step="any" required value={stopPrice} onChange={(e) => setStopPrice(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
             </div>
             <div>
               <label htmlFor="jt-target" className="block text-slate-400 mb-1">Target ($)</label>
-              <input id="jt-target" type="number" step={0.01} value={targetPrice} onChange={(e) => setTargetPrice(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
+              <input id="jt-target" type="number" step="any" value={targetPrice} onChange={(e) => setTargetPrice(Number(e.target.value))} className="w-full h-9 px-2.5 rounded bg-[#0B0F17] border border-slate-700 font-mono text-slate-100" />
             </div>
           </div>
 
@@ -683,7 +688,7 @@ export function TradeJournalPage() {
             {/* Mobile Journal Cards */}
             <div className="md:hidden divide-y divide-slate-800/70">
               {filteredTrades.map((t) => {
-                const entrySlip = ((t.actual_entry - t.planned_entry) / Math.max(0.01, t.planned_entry)) * 100;
+                const entrySlip = ((t.actual_entry - t.planned_entry) / Math.max(1e-6, t.planned_entry)) * 100;
                 return (
                   <div key={`m-jt-${t.id}`} className="p-4 space-y-2.5 text-xs">
                     <div className="flex items-start justify-between gap-2">
@@ -705,7 +710,7 @@ export function TradeJournalPage() {
                     <div className="grid grid-cols-2 gap-2 p-2.5 rounded-lg bg-[#0B0F17] border border-slate-800 font-mono tabular-nums text-[11px]">
                       <div>
                         <span className="text-slate-500 block font-sans">Entry (Plan → Act)</span>
-                        <span className="text-slate-200">{fmtCurrency(t.planned_entry)} → {fmtCurrency(t.actual_entry)}</span>
+                        <span className="text-slate-200">{fmtPrice(t.planned_entry)} → {fmtPrice(t.actual_entry)}</span>
                         <span className={`block ${Math.abs(entrySlip) > 0.5 ? 'text-amber-400' : 'text-slate-500'}`}>
                           Drift {fmtPct(entrySlip, 2, true)}
                         </span>
@@ -713,9 +718,9 @@ export function TradeJournalPage() {
                       <div>
                         <span className="text-slate-500 block font-sans">Exit / Qty</span>
                         <span className="text-slate-200">
-                          {t.actual_exit != null ? fmtCurrency(t.actual_exit) : 'Open'} · {t.planned_qty}/{t.actual_qty} sh
+                          {t.actual_exit != null ? fmtPrice(t.actual_exit) : 'Open'} · {fmtQty(t.planned_qty)}/{fmtQty(t.actual_qty)} {isCryptoSymbol(t.symbol) ? 'units' : 'sh'}
                         </span>
-                        <span className="block text-slate-500">Stop {fmtCurrency(t.stop_price)}</span>
+                        <span className="block text-slate-500">Stop {fmtPrice(t.stop_price)}</span>
                       </div>
                     </div>
 
@@ -759,7 +764,7 @@ export function TradeJournalPage() {
               </thead>
               <tbody className="divide-y divide-slate-800/70">
                 {filteredTrades.map((t) => {
-                  const entrySlip = ((t.actual_entry - t.planned_entry) / Math.max(0.01, t.planned_entry)) * 100;
+                  const entrySlip = ((t.actual_entry - t.planned_entry) / Math.max(1e-6, t.planned_entry)) * 100;
                   return (
                     <tr key={t.id} className="hover:bg-slate-800/25 align-top">
                       <td className="py-3 px-4">
@@ -771,17 +776,17 @@ export function TradeJournalPage() {
                       </td>
                       <td className="py-3 px-3 font-mono tabular-nums whitespace-nowrap">
                         <p className="text-slate-200">
-                          {fmtCurrency(t.planned_entry)} → {fmtCurrency(t.actual_entry)}
+                          {fmtPrice(t.planned_entry)} → {fmtPrice(t.actual_entry)}
                         </p>
                         <p className={`text-[11px] ${Math.abs(entrySlip) > 0.5 ? 'text-amber-400' : 'text-slate-500'}`}>
-                          Drift {fmtPct(entrySlip, 2, true)} · Stop {fmtCurrency(t.stop_price)}
+                          Drift {fmtPct(entrySlip, 2, true)} · Stop {fmtPrice(t.stop_price)}
                         </p>
                       </td>
                       <td className="py-3 px-3 font-mono tabular-nums whitespace-nowrap text-slate-300">
                         {t.actual_exit != null ? (
                           <>
                             <p>
-                              {t.planned_exit != null ? fmtCurrency(t.planned_exit) : '—'} → {fmtCurrency(t.actual_exit)}
+                              {t.planned_exit != null ? fmtPrice(t.planned_exit) : '—'} → {fmtPrice(t.actual_exit)}
                             </p>
                             <p className="text-[11px] text-slate-500">{t.exit_time || 'Closed'}</p>
                           </>
@@ -790,9 +795,9 @@ export function TradeJournalPage() {
                         )}
                       </td>
                       <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-200 whitespace-nowrap">
-                        {t.planned_qty} /{' '}
+                        {fmtQty(t.planned_qty)} /{' '}
                         <span className={t.actual_qty !== t.planned_qty ? 'text-amber-400 font-semibold' : ''}>
-                          {t.actual_qty}
+                          {fmtQty(t.actual_qty)}
                         </span>
                       </td>
                       <td

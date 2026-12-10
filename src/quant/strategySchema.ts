@@ -49,7 +49,7 @@ export const StrategySpecSchema = z.object({
   name: z.string().min(2).max(120),
   thesis: z.string().max(1000).optional(),
   direction: z.enum(['long', 'short', 'both']).optional().default('long'),
-  universe: z.array(z.string().min(1).max(12)).min(1, 'At least one symbol is required'),
+  universe: z.array(z.string().min(1).max(16)).min(1, 'At least one symbol is required'),
   timeframe: z.enum(['1d', '4h', '1h', '15m', '5m', '1m']).default('1d'),
   data_start: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'data_start must be YYYY-MM-DD'),
   data_end: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'data_end must be YYYY-MM-DD'),
@@ -76,9 +76,9 @@ export const StrategySpecSchema = z.object({
     risk_per_trade: z.number().positive().max(100000),
     max_position_pct_equity: z.number().min(1).max(100).default(20),
     max_open_positions: z.number().int().min(1).max(20).default(1),
-    stop_loss_pct: z.number().min(0.5).max(50),
+    stop_loss_pct: z.number().min(0.5).max(60),
     take_profit_pct: z.number().min(0.5).max(200).optional(),
-    trailing_stop_pct: z.number().min(0.5).max(50).optional(),
+    trailing_stop_pct: z.number().min(0.5).max(60).optional(),
     scale_out_pct: z.number().min(10).max(90).optional(),
     scale_out_at_r: z.number().min(0.5).max(10).optional(),
     scale_out_after_days: z.number().int().min(1).max(60).optional(),
@@ -87,6 +87,7 @@ export const StrategySpecSchema = z.object({
   }),
   costs: z.object({
     commission_per_share: z.number().min(0).max(1).default(0.005),
+    commission_bps: z.number().min(0).max(200).optional(),
     slippage_bps: z.number().min(0).max(200).default(5),
     borrow_fee_annual_pct: z.number().min(0).max(100).optional().default(0),
   }),
@@ -990,6 +991,259 @@ costs:
   commission_per_share: 0.005
   slippage_bps: 7
   borrow_fee_annual_pct: 1.5
+
+validation:
+  walk_forward:
+    train_window: 540d
+    test_window: 180d
+    step: 90d
+    mode: rolling
+    purge_bars: 3
+    embargo_bars: 2
+  holdout:
+    last_pct: 20
+`,
+  },
+  {
+    id: 'crypto_btc_donchian_trend_v1',
+    name: 'Crypto Majors 20-Day Donchian Trend Rider',
+    status: 'Validated',
+    thesis:
+      '24/7 spot crypto trend-following swing on BTC, ETH, and SOL: activates when BTC trades above its 50-day SMA, entering 20-day Donchian breakouts with volume expansion, 10 bps spot exchange fee modeling, 50% scale-out at +2R, breakeven protection at +1.5R, and a 14% trailing stop.',
+    yaml: `strategy_id: crypto_btc_donchian_trend_v1
+name: Crypto Majors 20-Day Donchian Trend Rider
+thesis: >-
+  24/7 spot crypto trend-following swing on BTC, ETH, and SOL: enters 20-day Donchian breakouts
+  while BTC trades above its 50-day SMA, models 10 bps exchange taker fees, scales out 50% at
+  +2R, moves stop to breakeven at +1.5R, and rides trends with a 14% trailing stop.
+direction: long
+universe:
+  - BTC-USD
+  - ETH-USD
+  - SOL-USD
+timeframe: 1d
+data_start: "2020-01-01"
+data_end: "2026-12-01"
+
+entry:
+  require_all:
+    - market_above_sma: 50
+    - close_above_sma: 50
+    - price_breaks_donchian_high: 20
+    - volume_above_sma_mult: 1.05
+
+exit:
+  any_of:
+    - price_breaks_donchian_low: 10
+    - trailing_stop_pct: 14
+    - time_stop_days: 60
+
+risk:
+  position_sizing: percent_equity_risk
+  risk_per_trade: 1.25
+  max_position_pct_equity: 30
+  max_open_positions: 3
+  stop_loss_pct: 12
+  trailing_stop_pct: 14
+  scale_out_pct: 50
+  scale_out_at_r: 2
+  move_stop_to_breakeven_at_r: 1.5
+  daily_loss_limit_pct: 4
+
+costs:
+  commission_per_share: 0
+  commission_bps: 10
+  slippage_bps: 10
+
+validation:
+  walk_forward:
+    train_window: 540d
+    test_window: 180d
+    step: 90d
+    mode: rolling
+    purge_bars: 5
+    embargo_bars: 2
+  holdout:
+    last_pct: 20
+`,
+  },
+  {
+    id: 'crypto_4h_ema21_momentum_v1',
+    name: 'Crypto 4H 24/7 Momentum Inflection Swing',
+    status: 'Backtested',
+    thesis:
+      'True 24/7 4-hour crypto swing strategy (6 UTC candles/day): captures multi-day crypto momentum waves on BTC, ETH, SOL, and AVAX when 9-EMA > 21-EMA, Stoch %K crosses above 20, and MACD histogram turns positive, taking 50% at +1.8R and riding the 21-EMA.',
+    yaml: `strategy_id: crypto_4h_ema21_momentum_v1
+name: Crypto 4H 24/7 Momentum Inflection Swing
+thesis: >-
+  True 24/7 4-hour crypto swing strategy: enters BTC, ETH, SOL, and AVAX momentum waves when
+  9-EMA > 21-EMA, Stoch %K crosses above 20, and MACD histogram turns positive. Models 10 bps
+  spot exchange fees with 50% partial scale-out at +1.8R.
+direction: long
+universe:
+  - BTC-USD
+  - ETH-USD
+  - SOL-USD
+  - AVAX-USD
+timeframe: 4h
+data_start: "2025-10-01"
+data_end: "2026-12-01"
+
+entry:
+  require_all:
+    - ema_fast_above_slow: true
+    - stoch_k_crosses_above: 20
+    - macd_histogram_turns_positive: true
+
+exit:
+  any_of:
+    - close_below_ema: 21
+    - trailing_stop_pct: 9
+    - time_stop_days: 12
+
+risk:
+  position_sizing: percent_equity_risk
+  risk_per_trade: 1
+  max_position_pct_equity: 25
+  max_open_positions: 3
+  stop_loss_pct: 7.5
+  trailing_stop_pct: 9
+  scale_out_pct: 50
+  scale_out_at_r: 1.8
+  move_stop_to_breakeven_at_r: 1.1
+  daily_loss_limit_pct: 3.5
+
+costs:
+  commission_per_share: 0
+  commission_bps: 10
+  slippage_bps: 12
+
+validation:
+  walk_forward:
+    train_window: 180d
+    test_window: 60d
+    step: 30d
+    mode: rolling
+    purge_bars: 6
+    embargo_bars: 3
+  holdout:
+    last_pct: 20
+`,
+  },
+  {
+    id: 'crypto_alt_rs_leader_v1',
+    name: 'Altcoin RS-Leader Rotation (vs BTC)',
+    status: 'Backtested',
+    thesis:
+      'High-beta altcoin relative-strength leader rotation benchmarked against BTC-USD: buys altcoins outperforming Bitcoin (RS >= 65) during BTC risk-on regimes (BTC > 50-SMA) on a 15-day Donchian breakout with volume expansion, scaling out 50% at +2R and trailing with the 21-EMA.',
+    yaml: `strategy_id: crypto_alt_rs_leader_v1
+name: Altcoin RS-Leader Rotation (vs BTC)
+thesis: >-
+  Rotates into altcoins showing strong relative strength vs BTC-USD (RS >= 65) during BTC
+  bull regimes (BTC > 50-SMA), entering 15-day breakouts with volume expansion and fractional
+  position sizing including sub-dollar coins like DOGE and XRP.
+direction: long
+universe:
+  - SOL-USD
+  - AVAX-USD
+  - LINK-USD
+  - DOGE-USD
+  - XRP-USD
+  - SUI-USD
+timeframe: 1d
+data_start: "2020-01-01"
+data_end: "2026-12-01"
+
+entry:
+  require_all:
+    - market_above_sma: 50
+    - min_rs_rating: 65
+    - close_above_sma: 50
+    - price_breaks_donchian_high: 15
+    - volume_above_sma_mult: 1.15
+
+exit:
+  any_of:
+    - close_below_ema: 21
+    - trailing_stop_pct: 15
+    - time_stop_days: 35
+
+risk:
+  position_sizing: percent_equity_risk
+  risk_per_trade: 1
+  max_position_pct_equity: 22
+  max_open_positions: 3
+  stop_loss_pct: 12
+  trailing_stop_pct: 15
+  scale_out_pct: 50
+  scale_out_at_r: 2
+  move_stop_to_breakeven_at_r: 1.5
+  daily_loss_limit_pct: 4
+
+costs:
+  commission_per_share: 0
+  commission_bps: 10
+  slippage_bps: 15
+
+validation:
+  walk_forward:
+    train_window: 540d
+    test_window: 180d
+    step: 90d
+    mode: rolling
+    purge_bars: 5
+    embargo_bars: 2
+  holdout:
+    last_pct: 20
+`,
+  },
+  {
+    id: 'crypto_oversold_flush_reversion_v1',
+    name: 'Crypto Bull-Regime Oversold Flush Snapback',
+    status: 'Validated',
+    thesis:
+      'Counter-trend spot crypto mean-reversion inside macro bull cycles: buys leverage liquidation flushes (RSI-14 < 36 and RSI-2 < 20) strictly while both BTC and the coin hold above their 200-day SMA, exiting rapidly into relief bounces above RSI 64 or +14% gain.',
+    yaml: `strategy_id: crypto_oversold_flush_reversion_v1
+name: Crypto Bull-Regime Oversold Flush Snapback
+thesis: >-
+  Buys sharp crypto leverage flushes (RSI-14 < 36 and RSI-2 < 20) only inside confirmed bull
+  cycles (BTC > 200-SMA and coin > 200-SMA), taking rapid snapback profits above RSI 64,
+  +14% gain, or a 14-day time stop.
+direction: long
+universe:
+  - BTC-USD
+  - ETH-USD
+  - SOL-USD
+  - LINK-USD
+timeframe: 1d
+data_start: "2020-01-01"
+data_end: "2026-12-01"
+
+entry:
+  require_all:
+    - market_above_sma: 200
+    - close_above_sma: 200
+    - rsi_below: 36
+    - rsi2_below: 20
+
+exit:
+  any_of:
+    - rsi_above: 64
+    - take_profit_pct: 14
+    - time_stop_days: 14
+
+risk:
+  position_sizing: percent_equity_risk
+  risk_per_trade: 1.25
+  max_position_pct_equity: 25
+  max_open_positions: 3
+  stop_loss_pct: 10
+  daily_loss_limit_pct: 3.5
+
+costs:
+  commission_per_share: 0
+  commission_bps: 10
+  slippage_bps: 10
 
 validation:
   walk_forward:

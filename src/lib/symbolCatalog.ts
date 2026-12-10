@@ -1,7 +1,7 @@
 export interface CatalogSymbol {
   symbol: string;
   name: string;
-  asset_class: 'Equity' | 'Index ETF' | 'Leveraged ETF' | 'Sector ETF';
+  asset_class: 'Equity' | 'Index ETF' | 'Leveraged ETF' | 'Sector ETF' | 'Crypto';
   leverage_factor: number;
   category: string;
 }
@@ -49,6 +49,20 @@ export const POPULAR_SYMBOL_CATALOG: CatalogSymbol[] = [
   { symbol: 'MU', name: 'Micron Technology, Inc.', asset_class: 'Equity', leverage_factor: 1, category: 'Semiconductors' },
   { symbol: 'ARM', name: 'Arm Holdings plc', asset_class: 'Equity', leverage_factor: 1, category: 'Semiconductors' },
   { symbol: 'CRWD', name: 'CrowdStrike Holdings, Inc.', asset_class: 'Equity', leverage_factor: 1, category: 'Cybersecurity' },
+
+  // Cryptocurrencies (24/7 Spot)
+  { symbol: 'BTC-USD', name: 'Bitcoin (Spot USD)', asset_class: 'Crypto', leverage_factor: 1, category: 'Crypto' },
+  { symbol: 'ETH-USD', name: 'Ethereum (Spot USD)', asset_class: 'Crypto', leverage_factor: 1, category: 'Crypto' },
+  { symbol: 'SOL-USD', name: 'Solana (Spot USD)', asset_class: 'Crypto', leverage_factor: 1, category: 'Crypto' },
+  { symbol: 'BNB-USD', name: 'BNB (Spot USD)', asset_class: 'Crypto', leverage_factor: 1, category: 'Crypto' },
+  { symbol: 'XRP-USD', name: 'XRP (Spot USD)', asset_class: 'Crypto', leverage_factor: 1, category: 'Crypto' },
+  { symbol: 'DOGE-USD', name: 'Dogecoin (Spot USD)', asset_class: 'Crypto', leverage_factor: 1, category: 'Crypto' },
+  { symbol: 'AVAX-USD', name: 'Avalanche (Spot USD)', asset_class: 'Crypto', leverage_factor: 1, category: 'Crypto' },
+  { symbol: 'LINK-USD', name: 'Chainlink (Spot USD)', asset_class: 'Crypto', leverage_factor: 1, category: 'Crypto' },
+  { symbol: 'ADA-USD', name: 'Cardano (Spot USD)', asset_class: 'Crypto', leverage_factor: 1, category: 'Crypto' },
+  { symbol: 'SUI-USD', name: 'Sui (Spot USD)', asset_class: 'Crypto', leverage_factor: 1, category: 'Crypto' },
+  { symbol: 'LTC-USD', name: 'Litecoin (Spot USD)', asset_class: 'Crypto', leverage_factor: 1, category: 'Crypto' },
+  { symbol: 'DOT-USD', name: 'Polkadot (Spot USD)', asset_class: 'Crypto', leverage_factor: 1, category: 'Crypto' },
 ];
 
 export function findCatalogSymbol(ticker: string): CatalogSymbol | undefined {

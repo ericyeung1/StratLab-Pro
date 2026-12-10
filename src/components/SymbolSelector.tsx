@@ -3,11 +3,12 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Plus, Search, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { findCatalogSymbol, POPULAR_SYMBOL_CATALOG, type CatalogSymbol } from '../lib/symbolCatalog';
+import { isCryptoSymbol } from '../quant/cryptoUtils';
 
 export interface TrackedSymbolItem {
   symbol: string;
   name: string;
-  asset_class: 'Equity' | 'Index ETF' | 'Leveraged ETF' | 'Sector ETF';
+  asset_class: 'Equity' | 'Index ETF' | 'Leveraged ETF' | 'Sector ETF' | 'Crypto';
   leverage_factor: number;
   bar_count?: number;
 }
@@ -70,7 +71,7 @@ export function MultiSymbolSelector({
         body: JSON.stringify({
           symbol: item.symbol.toUpperCase(),
           name: item.name,
-          asset_class: item.asset_class ?? 'Equity',
+          asset_class: item.asset_class ?? (isCryptoSymbol(item.symbol) ? 'Crypto' : 'Equity'),
           leverage_factor: item.leverage_factor ?? 1,
         }),
       }),
@@ -114,7 +115,7 @@ export function MultiSymbolSelector({
   const normalizedQuery = query.trim().toUpperCase();
   const isCustomTickerValid =
     normalizedQuery.length >= 1 &&
-    normalizedQuery.length <= 10 &&
+    normalizedQuery.length <= 16 &&
     /^[A-Z0-9.-]+$/.test(normalizedQuery);
 
   const filteredCatalog = useMemo(() => {
@@ -199,7 +200,7 @@ export function MultiSymbolSelector({
                   }
                 }
               }}
-              placeholder="Search ticker or type custom (e.g. NVDA, TQQQ, AAPL)..."
+              placeholder="Search ticker or type custom (e.g. BTC-USD, SOL-USD, NVDA)..."
               aria-label="Search or enter symbol ticker"
               className="flex-1 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
@@ -312,7 +313,7 @@ interface SingleSymbolPickerProps {
 export function SingleSymbolPicker({
   value,
   onSelect,
-  placeholder = 'Search or add ticker (NVDA, TQQQ, AAPL...)',
+  placeholder = 'Search or add ticker (BTC-USD, SOL-USD, NVDA...)',
   buttonLabel,
 }: SingleSymbolPickerProps) {
   const qc = useQueryClient();
@@ -373,7 +374,7 @@ export function SingleSymbolPicker({
   const normalizedQuery = query.trim().toUpperCase();
   const isCustomValid =
     normalizedQuery.length >= 1 &&
-    normalizedQuery.length <= 10 &&
+    normalizedQuery.length <= 16 &&
     /^[A-Z0-9.-]+$/.test(normalizedQuery);
   const exactMatch = findCatalogSymbol(normalizedQuery);
 
@@ -468,10 +469,11 @@ export function SingleSymbolPicker({
                       setQuery('');
                       setOpen(false);
                     } else {
+                      const cryptoFlag = isCryptoSymbol(normalizedQuery);
                       addMutation.mutate({
                         symbol: normalizedQuery,
-                        name: `${normalizedQuery} US Equity`,
-                        asset_class: 'Equity',
+                        name: cryptoFlag ? `${normalizedQuery} (Spot Crypto)` : `${normalizedQuery} US Equity`,
+                        asset_class: cryptoFlag ? 'Crypto' : 'Equity',
                         leverage_factor: 1,
                       });
                     }
@@ -494,14 +496,15 @@ export function SingleSymbolPicker({
             <button
               type="button"
               disabled={addMutation.isPending}
-              onClick={() =>
+              onClick={() => {
+                const cryptoFlag = isCryptoSymbol(normalizedQuery);
                 addMutation.mutate({
                   symbol: normalizedQuery,
-                  name: `${normalizedQuery} US Equity`,
-                  asset_class: 'Equity',
+                  name: cryptoFlag ? `${normalizedQuery} (Spot Crypto)` : `${normalizedQuery} US Equity`,
+                  asset_class: cryptoFlag ? 'Crypto' : 'Equity',
                   leverage_factor: 1,
-                })
-              }
+                });
+              }}
               className="w-full px-3 py-2.5 text-left flex items-center justify-between gap-2 bg-blue-600/15 hover:bg-blue-600/25 border-b border-slate-800 cursor-pointer"
             >
               <div>

@@ -19,11 +19,13 @@ import {
   Layers,
   HelpCircle,
   Compass,
+  Waves,
 } from 'lucide-react';
 
 export type PageId =
   | 'dashboard'
   | 'scanner'
+  | 'smart-money'
   | 'market-data'
   | 'strategies'
   | 'backtest'
@@ -43,6 +45,7 @@ export const NAV_ITEMS: Array<{
 }> = [
   { id: 'dashboard', label: 'Dashboard', shortLabel: 'Home', icon: LayoutDashboard },
   { id: 'scanner', label: 'Scanner & Blotter', shortLabel: 'Scan', icon: Radar },
+  { id: 'smart-money', label: 'Smart Money', shortLabel: 'Smart', icon: Waves },
   { id: 'market-data', label: 'Market Data', shortLabel: 'Data', icon: CandlestickChart },
   { id: 'strategies', label: 'Strategy Library', shortLabel: 'Strategies', icon: FileCode2 },
   { id: 'backtest', label: 'Backtest', shortLabel: 'Backtest', icon: Play },
@@ -251,7 +254,7 @@ export function AppShell({
         aria-label="Mobile Quick Navigation"
         className="lg:hidden fixed bottom-0 inset-x-0 z-30 pb-[env(safe-area-inset-bottom)] bg-[#0E1422]/95 backdrop-blur border-t border-slate-800 grid grid-cols-5"
       >
-        {(['dashboard', 'scanner', 'market-data', 'backtest', 'journal'] as PageId[]).map((pid) => {
+        {(['dashboard', 'scanner', 'smart-money', 'market-data', 'backtest'] as PageId[]).map((pid) => {
           const item = NAV_ITEMS.find((n) => n.id === pid)!;
           const Icon = item.icon;
           const active = activePage === pid;
@@ -260,6 +263,7 @@ export function AppShell({
               key={pid}
               type="button"
               onClick={() => handleSelect(pid)}
+              aria-label={item.label}
               aria-current={active ? 'page' : undefined}
               className={`min-h-[50px] py-1.5 flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer transition-colors ${
                 active ? 'text-blue-400' : 'text-slate-400 hover:text-slate-200'

@@ -15,8 +15,9 @@ import {
   Calendar,
   X,
 } from 'lucide-react';
-import { apiFetch, fmtCurrency, fmtPct, fmtSignedCurrency } from '../lib/api';
+import { apiFetch, fmtCurrency, fmtPct, fmtPrice, fmtQty, fmtSignedCurrency } from '../lib/api';
 import { SingleSymbolPicker, type TrackedSymbolItem } from '../components/SymbolSelector';
+import { floorQty, isCryptoSymbol, roundPrice } from '../quant/cryptoUtils';
 
 interface SpyRegime {
   symbol: string;
@@ -148,6 +149,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
         accountEquity: number;
         defaultRiskPct: number;
         spyRegime?: SpyRegime;
+        btcRegime?: SpyRegime;
         earningsBlackoutDays?: number;
         signals: ScannerSignal[];
       }>('/api/scanner/run', {
@@ -219,7 +221,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
       setShowStageForm(false);
       setNotice({
         ok: true,
-        text: `Staged paper position: ${vars.symbol} (${vars.shares} sh @ ${fmtCurrency(vars.entry_price)}). Live trading remains locked off.`,
+        text: `Staged paper position: ${vars.symbol} (${fmtQty(vars.shares)} ${isCryptoSymbol(vars.symbol) ? 'units' : 'sh'} @ ${fmtPrice(vars.entry_price)}). Live trading remains locked off.`,
       });
       qc.invalidateQueries({ queryKey: ['paper-orders'] });
       qc.invalidateQueries({ queryKey: ['dashboard'] });
@@ -285,6 +287,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
 
   const handlePickStageSymbol = async (item: TrackedSymbolItem) => {
     setStageSymbol(item.symbol);
+    const isCrypto = isCryptoSymbol(item.symbol) || item.asset_class === 'Crypto';
     const isLev = item.leverage_factor > 1 || item.asset_class === 'Leveraged ETF';
     setStageLev(isLev ? Math.max(2, item.leverage_factor) : 1);
     try {
@@ -293,13 +296,17 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
       );
       const last = res.candles?.[res.candles.length - 1]?.close;
       if (last && last > 0) {
-        const stopPct = isLev ? 0.08 : 0.05;
-        const stop = Number((last * (1 - stopPct)).toFixed(2));
-        const target = Number((last * (1 + stopPct * 1.8)).toFixed(2));
-        setStageEntry(Number(last.toFixed(2)));
+        const stopPct = isCrypto ? 0.08 : isLev ? 0.08 : 0.05;
+        const stop = roundPrice(last * (1 - stopPct));
+        const target = roundPrice(last * (1 + stopPct * 1.8));
+        setStageEntry(roundPrice(last));
         setStageStop(stop);
         setStageTarget(target);
-        setStageShares(Math.max(1, Math.floor(250 / Math.max(0.5, last - stop))));
+        setStageShares(
+          isCrypto
+            ? Math.max(0.0001, floorQty(250 / Math.max(1e-6, last - stop), true))
+            : Math.max(1, Math.floor(250 / Math.max(0.01, last - stop)))
+        );
       }
     } catch {
       // keep existing values
@@ -308,6 +315,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
 
   const signals = scanMutation.data?.signals ?? [];
   const spyRegime = scanMutation.data?.spyRegime;
+  const btcRegime = scanMutation.data?.btcRegime;
   const earningsBlackoutDays = scanMutation.data?.earningsBlackoutDays ?? 5;
 
   const filteredSignals = signals.filter((s) => {
@@ -319,14 +327,16 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
   });
 
   const openPreTradeChecklist = (sig: ScannerSignal) => {
-    const riskPerShare = Math.max(0.01, Math.abs(sig.lastClose - sig.suggestedStop));
+    const isCrypto = isCryptoSymbol(sig.symbol);
+    const activeRegime = isCrypto && btcRegime ? btcRegime : spyRegime;
+    const riskPerShare = Math.max(1e-6, Math.abs(sig.lastClose - sig.suggestedStop));
     const rewardPerShare = Math.abs(sig.suggestedTarget - sig.lastClose);
     const rrRatio = rewardPerShare / riskPerShare;
     setChecklistChecks({
-      regime: spyRegime ? spyRegime.aboveSma200 : true,
+      regime: activeRegime ? activeRegime.aboveSma200 : true,
       stopDefined: sig.suggestedStop > 0 && sig.suggestedStop < sig.lastClose,
       riskWithinLimit: sig.riskDollar > 0,
-      earningsCleared: !sig.earningsRisk,
+      earningsCleared: isCrypto ? true : !sig.earningsRisk,
       rrAcceptable: rrRatio >= 1.5,
     });
     setChecklistPlanNote('Scale 50% at +1.5R and raise stop to breakeven');
@@ -487,36 +497,72 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
       {activeTab === 'scanner' && (
         <div className="space-y-4">
           {/* Broad-Market Regime Strip */}
-          {spyRegime && (
-            <div className="px-5 py-3.5 rounded-xl bg-[#111827] border border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <span className="text-slate-400">Broad-Market Regime</span>
-                <span className="text-slate-600">·</span>
-                <span
-                  className={`font-semibold ${
-                    spyRegime.aboveSma200 && spyRegime.aboveSma50
-                      ? 'text-emerald-400'
-                      : spyRegime.aboveSma200
-                        ? 'text-amber-300'
-                        : 'text-red-400'
-                  }`}
-                >
-                  {spyRegime.label}
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums text-[11px] text-slate-300">
-                <span>SPY {spyRegime.close !== null ? fmtCurrency(spyRegime.close) : '—'}</span>
-                <span className={spyRegime.aboveSma50 ? 'text-emerald-400' : 'text-amber-300'}>
-                  {spyRegime.aboveSma50 ? 'Above' : 'Below'} 50-SMA
-                  {spyRegime.sma50 !== null ? ` (${fmtCurrency(spyRegime.sma50)})` : ''}
-                </span>
-                <span className={spyRegime.aboveSma200 ? 'text-emerald-400' : 'text-red-400'}>
-                  {spyRegime.aboveSma200 ? 'Above' : 'Below'} 200-SMA
-                </span>
-                <span className={spyRegime.emaUptrend ? 'text-emerald-400' : 'text-slate-400'}>
-                  EMA 9/21 {spyRegime.emaUptrend ? 'Bullish' : 'Bearish'}
-                </span>
-              </div>
+          {(spyRegime || btcRegime) && (
+            <div className="px-5 py-3.5 rounded-xl bg-[#111827] border border-slate-800 space-y-2.5 text-xs">
+              {spyRegime && (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="text-slate-400">US Equity Regime</span>
+                    <span className="text-slate-600">·</span>
+                    <span
+                      className={`font-semibold ${
+                        spyRegime.aboveSma200 && spyRegime.aboveSma50
+                          ? 'text-emerald-400'
+                          : spyRegime.aboveSma200
+                            ? 'text-amber-300'
+                            : 'text-red-400'
+                      }`}
+                    >
+                      {spyRegime.label}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums text-[11px] text-slate-300">
+                    <span>SPY {spyRegime.close !== null ? fmtPrice(spyRegime.close) : '—'}</span>
+                    <span className={spyRegime.aboveSma50 ? 'text-emerald-400' : 'text-amber-300'}>
+                      {spyRegime.aboveSma50 ? 'Above' : 'Below'} 50-SMA
+                      {spyRegime.sma50 !== null ? ` (${fmtPrice(spyRegime.sma50)})` : ''}
+                    </span>
+                    <span className={spyRegime.aboveSma200 ? 'text-emerald-400' : 'text-red-400'}>
+                      {spyRegime.aboveSma200 ? 'Above' : 'Below'} 200-SMA
+                    </span>
+                    <span className={spyRegime.emaUptrend ? 'text-emerald-400' : 'text-slate-400'}>
+                      EMA 9/21 {spyRegime.emaUptrend ? 'Bullish' : 'Bearish'}
+                    </span>
+                  </div>
+                </div>
+              )}
+              {btcRegime && (
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2.5 border-t border-slate-800/80">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="text-slate-400">Crypto 24/7 Regime</span>
+                    <span className="text-slate-600">·</span>
+                    <span
+                      className={`font-semibold ${
+                        btcRegime.aboveSma200 && btcRegime.aboveSma50
+                          ? 'text-emerald-400'
+                          : btcRegime.aboveSma200
+                            ? 'text-amber-300'
+                            : 'text-red-400'
+                      }`}
+                    >
+                      {btcRegime.label}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono tabular-nums text-[11px] text-slate-300">
+                    <span>BTC {btcRegime.close !== null ? fmtPrice(btcRegime.close) : '—'}</span>
+                    <span className={btcRegime.aboveSma50 ? 'text-emerald-400' : 'text-amber-300'}>
+                      {btcRegime.aboveSma50 ? 'Above' : 'Below'} 50-SMA
+                      {btcRegime.sma50 !== null ? ` (${fmtPrice(btcRegime.sma50)})` : ''}
+                    </span>
+                    <span className={btcRegime.aboveSma200 ? 'text-emerald-400' : 'text-red-400'}>
+                      {btcRegime.aboveSma200 ? 'Above' : 'Below'} 200-SMA
+                    </span>
+                    <span className={btcRegime.emaUptrend ? 'text-emerald-400' : 'text-slate-400'}>
+                      EMA 9/21 {btcRegime.emaUptrend ? 'Bullish' : 'Bearish'}
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -666,7 +712,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                         <p className="text-slate-200 font-medium mt-0.5 truncate">{sig.strategyName}</p>
                       </button>
                       <div className="text-right font-mono tabular-nums shrink-0">
-                        <p className="text-sm font-semibold text-slate-100">{fmtCurrency(sig.lastClose)}</p>
+                        <p className="text-sm font-semibold text-slate-100">{fmtPrice(sig.lastClose)}</p>
                         <p className={sig.change1dPct >= 0 ? 'text-emerald-400 text-[11px]' : 'text-red-400 text-[11px]'}>
                           {fmtPct(sig.change1dPct, 2, true)}
                         </p>
@@ -680,11 +726,11 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                         {sig.rsi14 !== null ? sig.rsi14.toFixed(0) : '—'}
                       </span>
                       <span>
-                        Stop {fmtCurrency(sig.suggestedStop)} · {sig.suggestedShares} sh ({fmtCurrency(sig.riskDollar, 0)})
+                        Stop {fmtPrice(sig.suggestedStop)} · {fmtQty(sig.suggestedShares)}{isCryptoSymbol(sig.symbol) ? '' : ' sh'} ({fmtCurrency(sig.riskDollar, 0)})
                       </span>
                     </div>
 
-                    {sig.earningsDate && (
+                    {!isCryptoSymbol(sig.symbol) && sig.earningsDate && (
                       <p
                         className={`text-[11px] font-mono tabular-nums ${
                           sig.earningsRisk ? 'text-amber-400 font-medium' : 'text-slate-500'
@@ -721,7 +767,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                     <th className="py-3 px-3 font-medium">Strategy</th>
                     <th className="py-3 px-3 font-medium">Signal</th>
                     <th className="py-3 px-3 font-medium text-right">Last Close</th>
-                    <th className="py-3 px-3 font-medium text-right">RS (SPY)</th>
+                    <th className="py-3 px-3 font-medium text-right">RS (Bench)</th>
                     <th className="py-3 px-3 font-medium text-right">Stoch / RSI</th>
                     <th className="py-3 px-3 font-medium">Matched Conditions</th>
                     <th className="py-3 px-3 font-medium text-right">Plan (Stop / Size)</th>
@@ -751,7 +797,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                               {sig.lastDate} · {sig.assetClass}
                             </span>
                           </button>
-                          {sig.earningsDate && (
+                          {!isCryptoSymbol(sig.symbol) && sig.earningsDate && (
                             <p
                               className={`mt-0.5 text-[11px] font-mono tabular-nums ${
                                 sig.earningsRisk ? 'text-amber-400 font-medium' : 'text-slate-500'
@@ -783,7 +829,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                           </span>
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums">
-                          <p className="text-slate-100">{fmtCurrency(sig.lastClose)}</p>
+                          <p className="text-slate-100">{fmtPrice(sig.lastClose)}</p>
                           <p className={sig.change1dPct >= 0 ? 'text-emerald-400 text-[11px]' : 'text-red-400 text-[11px]'}>
                             {fmtPct(sig.change1dPct, 2, true)}
                           </p>
@@ -813,7 +859,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums">
                           <p className="text-slate-200">
-                            Stop {fmtCurrency(sig.suggestedStop)} · {sig.suggestedShares} sh
+                            Stop {fmtPrice(sig.suggestedStop)} · {fmtQty(sig.suggestedShares)}{isCryptoSymbol(sig.symbol) ? '' : ' sh'}
                           </p>
                           <p className="text-[11px] text-slate-500">Risk {fmtCurrency(sig.riskDollar, 0)}</p>
                         </td>
@@ -837,7 +883,9 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
 
           {/* Pre-Trade Discipline Checklist Modal */}
           {checklistSignal && (() => {
-            const riskPerSh = Math.max(0.01, Math.abs(checklistSignal.lastClose - checklistSignal.suggestedStop));
+            const isCrypto = isCryptoSymbol(checklistSignal.symbol);
+            const activeRegime = isCrypto && btcRegime ? btcRegime : spyRegime;
+            const riskPerSh = Math.max(1e-6, Math.abs(checklistSignal.lastClose - checklistSignal.suggestedStop));
             const rewardPerSh = Math.abs(checklistSignal.suggestedTarget - checklistSignal.lastClose);
             const rr = rewardPerSh / riskPerSh;
             const checkedCount = Object.values(checklistChecks).filter(Boolean).length;
@@ -871,18 +919,20 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                     <div>
                       <span className="block font-sans text-[11px] text-slate-500">Entry / Stop</span>
                       <span className="text-slate-100">
-                        {fmtCurrency(checklistSignal.lastClose)} / {fmtCurrency(checklistSignal.suggestedStop)}
+                        {fmtPrice(checklistSignal.lastClose)} / {fmtPrice(checklistSignal.suggestedStop)}
                       </span>
                     </div>
                     <div>
                       <span className="block font-sans text-[11px] text-slate-500">Target / R:R</span>
                       <span className="text-emerald-400">
-                        {fmtCurrency(checklistSignal.suggestedTarget)} ({rr.toFixed(1)}R)
+                        {fmtPrice(checklistSignal.suggestedTarget)} ({rr.toFixed(1)}R)
                       </span>
                     </div>
                     <div>
                       <span className="block font-sans text-[11px] text-slate-500">Position Size</span>
-                      <span className="text-slate-100">{checklistSignal.suggestedShares} sh</span>
+                      <span className="text-slate-100">
+                        {fmtQty(checklistSignal.suggestedShares)} {isCrypto ? 'units' : 'sh'}
+                      </span>
                     </div>
                     <div>
                       <span className="block font-sans text-[11px] text-slate-500">Defined Risk</span>
@@ -891,7 +941,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                   </div>
 
                   {/* Earnings Gap Guard Alert */}
-                  {checklistSignal.earningsRisk && (
+                  {!isCrypto && checklistSignal.earningsRisk && (
                     <div className="p-3 rounded-lg bg-amber-950/40 border border-amber-800/70 text-xs text-amber-200 flex items-start gap-2">
                       <Calendar className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                       <div>
@@ -912,11 +962,11 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                     {[
                       {
                         key: 'regime' as const,
-                        label: `Broad-market regime aligned (${spyRegime?.label ?? 'SPY checked'})`,
+                        label: `Broad-market regime aligned (${activeRegime?.label ?? (isCrypto ? 'BTC-USD checked' : 'SPY checked')})`,
                       },
                       {
                         key: 'stopDefined' as const,
-                        label: `Hard stop loss defined at ${fmtCurrency(checklistSignal.suggestedStop)}`,
+                        label: `Hard stop loss defined at ${fmtPrice(checklistSignal.suggestedStop)}`,
                       },
                       {
                         key: 'riskWithinLimit' as const,
@@ -924,9 +974,11 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                       },
                       {
                         key: 'earningsCleared' as const,
-                        label: checklistSignal.earningsDate
-                          ? `Earnings date (${checklistSignal.earningsDate}) reviewed and acceptable`
-                          : 'No imminent earnings announcement on calendar',
+                        label: isCrypto
+                          ? '24/7 crypto pair — no corporate earnings blackout'
+                          : checklistSignal.earningsDate
+                            ? `Earnings date (${checklistSignal.earningsDate}) reviewed and acceptable`
+                            : 'No imminent earnings announcement on calendar',
                       },
                       {
                         key: 'rrAcceptable' as const,
@@ -1035,7 +1087,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                   <input
                     id="stage-entry"
                     type="number"
-                    step={0.01}
+                    step="any"
                     required
                     value={stageEntry}
                     onChange={(e) => setStageEntry(Number(e.target.value))}
@@ -1047,7 +1099,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                   <input
                     id="stage-stop"
                     type="number"
-                    step={0.01}
+                    step="any"
                     required
                     value={stageStop}
                     onChange={(e) => setStageStop(Number(e.target.value))}
@@ -1059,21 +1111,24 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                   <input
                     id="stage-target"
                     type="number"
-                    step={0.01}
+                    step="any"
                     value={stageTarget}
                     onChange={(e) => setStageTarget(Number(e.target.value))}
                     className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-xs text-slate-100"
                   />
                 </div>
                 <div>
-                  <label htmlFor="stage-shares" className="block text-xs text-slate-400 mb-1">Shares</label>
+                  <label htmlFor="stage-shares" className="block text-xs text-slate-400 mb-1">
+                    {isCryptoSymbol(stageSymbol) ? 'Units (Coins)' : 'Shares'}
+                  </label>
                   <input
                     id="stage-shares"
                     type="number"
-                    min={1}
+                    step="any"
+                    min={0.000001}
                     required
                     value={stageShares}
-                    onChange={(e) => setStageShares(Number(e.target.value) || 1)}
+                    onChange={(e) => setStageShares(Number(e.target.value))}
                     className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-xs text-slate-100"
                   />
                 </div>
@@ -1143,7 +1198,9 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                       >
                         <span className="font-mono text-sm font-semibold text-blue-300">{po.symbol}</span>
                         <span className="text-slate-500 mx-1.5">·</span>
-                        <span className="text-slate-400 uppercase">{po.direction} {po.shares} sh</span>
+                        <span className="text-slate-400 uppercase">
+                          {po.direction} {fmtQty(po.shares)} {isCryptoSymbol(po.symbol) ? 'units' : 'sh'}
+                        </span>
                         <p className="text-slate-300 mt-0.5 truncate">{po.strategy_name}</p>
                       </button>
                       <div className="text-right font-mono tabular-nums shrink-0">
@@ -1157,11 +1214,11 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                     <div className="grid grid-cols-3 gap-2 p-2.5 rounded-lg bg-[#0B0F17] border border-slate-800 font-mono tabular-nums text-[11px]">
                       <div>
                         <span className="text-slate-500 block font-sans">Entry</span>
-                        <span className="text-slate-200">{fmtCurrency(po.entry_price)}</span>
+                        <span className="text-slate-200">{fmtPrice(po.entry_price)}</span>
                       </div>
                       <div>
                         <span className="text-slate-500 block font-sans">Mark</span>
-                        <span className="text-slate-100">{fmtCurrency(po.current_price)}</span>
+                        <span className="text-slate-100">{fmtPrice(po.current_price)}</span>
                       </div>
                       <div>
                         <span className="text-slate-500 block font-sans">Stop</span>
@@ -1169,7 +1226,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                           <div className="flex items-center gap-1 mt-0.5">
                             <input
                               type="number"
-                              step={0.01}
+                              step="any"
                               value={editingStopVal}
                               onChange={(e) => setEditingStopVal(Number(e.target.value))}
                               className="w-16 h-7 px-1.5 rounded bg-[#111827] border border-blue-500 text-slate-100"
@@ -1191,7 +1248,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                             }}
                             className="text-blue-300 underline decoration-dotted cursor-pointer"
                           >
-                            {fmtCurrency(po.stop_price)}
+                            {fmtPrice(po.stop_price)}
                           </button>
                         )}
                       </div>
@@ -1261,22 +1318,22 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                           </span>
                         </td>
                         <td className="py-3 px-3 text-slate-300">{po.strategy_name}</td>
-                        <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-200">{po.shares}</td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-200">{fmtQty(po.shares)}</td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-300">
-                          {fmtCurrency(po.entry_price)}
+                          {fmtPrice(po.entry_price)}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-100">
-                          {fmtCurrency(po.current_price)}
+                          {fmtPrice(po.current_price)}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums">
                           {editingStopId === po.id ? (
                             <div className="inline-flex items-center gap-1">
                               <input
                                 type="number"
-                                step={0.01}
+                                step="any"
                                 value={editingStopVal}
                                 onChange={(e) => setEditingStopVal(Number(e.target.value))}
-                                className="w-20 h-7 px-2 rounded bg-[#0B0F17] border border-blue-500 text-xs text-slate-100"
+                                className="w-24 h-7 px-2 rounded bg-[#0B0F17] border border-blue-500 text-xs text-slate-100"
                               />
                               <button
                                 type="button"
@@ -1296,7 +1353,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                               title="Click to trail stop loss"
                               className="text-slate-300 hover:text-blue-300 underline decoration-dotted cursor-pointer"
                             >
-                              {fmtCurrency(po.stop_price)}
+                              {fmtPrice(po.stop_price)}
                             </button>
                           )}
                         </td>
@@ -1347,7 +1404,8 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                     Close {closingOrder.symbol} & Log to Trade Journal
                   </h3>
                   <p className="text-xs text-slate-400 mt-0.5">
-                    Entry {fmtCurrency(closingOrder.entry_price)} · {closingOrder.shares} sh · Stop {fmtCurrency(closingOrder.stop_price)}
+                    Entry {fmtPrice(closingOrder.entry_price)} · {fmtQty(closingOrder.shares)}{' '}
+                    {isCryptoSymbol(closingOrder.symbol) ? 'units' : 'sh'} · Stop {fmtPrice(closingOrder.stop_price)}
                   </p>
                 </div>
                 <div className="grid grid-cols-2 gap-3">
@@ -1356,7 +1414,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                     <input
                       id="close-exit"
                       type="number"
-                      step={0.01}
+                      step="any"
                       value={closeExitPrice}
                       onChange={(e) => setCloseExitPrice(Number(e.target.value))}
                       className="w-full h-10 px-3 rounded-lg bg-[#0B0F17] border border-slate-700 font-mono text-sm text-slate-100"

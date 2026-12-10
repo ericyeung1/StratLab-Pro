@@ -16,7 +16,14 @@ import {
   verifyPassword,
   writeAuditLog,
 } from './server/db.ts';
-import { getProviderStatuses, invokeAIProvider, type AIProviderId } from './server/aiService.ts';
+import {
+  getOmniRouteDefaultModel,
+  getProviderStatuses,
+  getProviderStatusesWithLiveModels,
+  invokeAIProvider,
+  probeOmniRoute,
+  type AIProviderId,
+} from './server/aiService.ts';
 import {
   connectMoomoo,
   disconnectMoomoo,
@@ -24,8 +31,28 @@ import {
   incrementMoomooQuota,
   parseOhlcvCsv,
 } from './server/moomooService.ts';
+import { fetchCryptoSpotBars } from './server/cryptoService.ts';
+import {
+  buildExplorerUrl,
+  detectLiveSmartMoneySignals,
+  fetchHistoricalSmartMoneySeries,
+  fetchMemecoinRadar,
+  fetchOnChainFlows,
+  fetchSmartMoneyRadar,
+  fetchWalletHistoricalEvents,
+  fetchWalletLiveActivity,
+  fetchWhaleTape,
+  isValidWalletAddress,
+  type WalletChain,
+} from './server/smartMoneyService.ts';
 import { fetchYahooHistoricalBars } from './server/yahooService.ts';
 import { runBacktest } from './src/quant/backtester.ts';
+import {
+  runSmartMoneySignalBacktest,
+  runWalletCopyReplayBacktest,
+  type SmartMoneyHistoryPoint,
+} from './src/quant/smartMoneyBacktester.ts';
+import { floorQty, isCryptoSymbol, isCryptoUniverse, roundPrice } from './src/quant/cryptoUtils.ts';
 import { computeAllIndicators, computeLatestRsRating, computeSMA, validateOHLCVBars } from './src/quant/indicators.ts';
 import { generateHistoricalBars } from './src/quant/marketDataGenerator.ts';
 import {
@@ -448,6 +475,7 @@ app.get('/api/dashboard', requireAuth, async (_req, res) => {
 // ============================================================================
 app.get('/api/symbols', requireAuth, (_req, res) => {
   const spyBars = loadPriceBars('SPY', '1d', 'forward');
+  const btcBars = loadPriceBars('BTC-USD', '1d', 'forward');
   const earningsRows = db.prepare(`SELECT symbol, earnings_date, timing, notes FROM earnings_calendar`).all() as Array<{
     symbol: string;
     earnings_date: string;
@@ -468,8 +496,15 @@ app.get('/api/symbols', requireAuth, (_req, res) => {
     .all()
     .map((r: any) => {
       const symBars = loadPriceBars(r.symbol, '1d', 'forward');
-      const rs = r.symbol === 'SPY' ? { rsRating: 50, rel63dPct: 0 } : computeLatestRsRating(symBars, spyBars);
-      const earn = earningsMap.get(String(r.symbol).toUpperCase());
+      const isCrypto = r.asset_class === 'Crypto' || isCryptoSymbol(r.symbol);
+      const rs = isCrypto
+        ? r.symbol === 'BTC-USD'
+          ? { rsRating: 50, rel63dPct: 0 }
+          : computeLatestRsRating(symBars, btcBars)
+        : r.symbol === 'SPY'
+          ? { rsRating: 50, rel63dPct: 0 }
+          : computeLatestRsRating(symBars, spyBars);
+      const earn = isCrypto ? undefined : earningsMap.get(String(r.symbol).toUpperCase());
       const daysToEarnings = earn
         ? Math.round((Date.parse(earn.earnings_date) - todayMs) / 86_400_000)
         : null;
@@ -492,10 +527,10 @@ const AddSymbolSchema = z.object({
     .trim()
     .toUpperCase()
     .min(1)
-    .max(10)
+    .max(16)
     .regex(/^[A-Z0-9.-]+$/, 'Ticker must be letters/numbers'),
   name: z.string().trim().min(1).max(120).optional(),
-  asset_class: z.enum(['Equity', 'Index ETF', 'Leveraged ETF', 'Sector ETF']).default('Equity'),
+  asset_class: z.enum(['Equity', 'Index ETF', 'Leveraged ETF', 'Sector ETF', 'Crypto']).default('Equity'),
   leverage_factor: z.number().min(1).max(5).default(1),
 });
 
@@ -505,16 +540,19 @@ app.post('/api/symbols', requireAuth, (req: AuthedRequest, res) => {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid symbol' });
     return;
   }
-  const { symbol, name, asset_class, leverage_factor } = parsed.data;
+  const { symbol, name, leverage_factor } = parsed.data;
+  const cryptoFlag = parsed.data.asset_class === 'Crypto' || isCryptoSymbol(symbol);
+  const resolvedClass = cryptoFlag ? 'Crypto' : parsed.data.asset_class;
+  const exchange = cryptoFlag ? 'CRYPTO' : 'US';
   db.prepare(
-    `INSERT INTO symbols (symbol, name, asset_class, leverage_factor, is_deleted)
-     VALUES (?, ?, ?, ?, 0)
-     ON CONFLICT(symbol) DO UPDATE SET name = excluded.name, asset_class = excluded.asset_class, leverage_factor = excluded.leverage_factor, is_deleted = 0, updated_at = datetime('now')`
-  ).run(symbol, name || `${symbol} US Equity`, asset_class, leverage_factor);
+    `INSERT INTO symbols (symbol, name, asset_class, exchange, leverage_factor, is_deleted)
+     VALUES (?, ?, ?, ?, ?, 0)
+     ON CONFLICT(symbol) DO UPDATE SET name = excluded.name, asset_class = excluded.asset_class, exchange = excluded.exchange, leverage_factor = excluded.leverage_factor, is_deleted = 0, updated_at = datetime('now')`
+  ).run(symbol, name || (cryptoFlag ? `${symbol} (Spot Crypto)` : `${symbol} US Equity`), resolvedClass, exchange, leverage_factor);
 
   const bars = generateHistoricalBars(symbol, '1d', '2019-01-02', '2026-12-01', 'forward');
-  storePriceBars(symbol, '1d', 'forward', bars, 'Moomoo Cache');
-  writeAuditLog(req.user!.username, 'symbols.add', symbol, { asset_class });
+  storePriceBars(symbol, '1d', 'forward', bars, cryptoFlag ? 'Crypto 24/7 Cache' : 'Moomoo Cache');
+  writeAuditLog(req.user!.username, 'symbols.add', symbol, { asset_class: resolvedClass });
 
   res.status(201).json({ symbol, barCount: bars.length });
 });
@@ -527,10 +565,10 @@ app.delete('/api/symbols/:symbol', requireAuth, (req: AuthedRequest, res) => {
 });
 
 const DownloadDataSchema = z.object({
-  symbol: z.string().trim().toUpperCase().min(1).max(10),
+  symbol: z.string().trim().toUpperCase().min(1).max(16),
   timeframe: z.enum(['1d', '4h', '1h', '15m', '5m', '1m']).default('1d'),
   adjustment: z.enum(['forward', 'backward', 'unadjusted']).default('forward'),
-  provider: z.enum(['moomoo', 'yahoo']).default('moomoo'),
+  provider: z.enum(['moomoo', 'yahoo', 'crypto']).default('moomoo'),
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default('2019-01-02'),
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default('2026-12-01'),
 });
@@ -549,12 +587,41 @@ app.post('/api/data/download', requireAuth, rateLimit('data', 40, 60_000), async
   let liveSource = false;
   let fallbackNote: string | undefined;
 
-  if (provider === 'yahoo') {
+  if (provider === 'crypto') {
+    const cryptoRes = await fetchCryptoSpotBars(symbol, timeframe as Timeframe);
+    if (cryptoRes.ok && cryptoRes.bars.length >= 5) {
+      bars = cryptoRes.bars;
+      providerLabel = cryptoRes.providerLabel;
+      liveSource = true;
+    } else {
+      const yahooFallback = await fetchYahooHistoricalBars(symbol, timeframe as Timeframe, adjustment as AdjustmentType);
+      if (yahooFallback.ok && yahooFallback.bars.length >= 5) {
+        bars = yahooFallback.bars;
+        providerLabel = yahooFallback.providerLabel;
+        liveSource = true;
+      } else {
+        bars = generateHistoricalBars(symbol, timeframe as Timeframe, startDate, endDate, adjustment as AdjustmentType);
+        providerLabel = 'Crypto 24/7 (Local Cache Fallback)';
+        fallbackNote = cryptoRes.warning || yahooFallback.warning;
+      }
+    }
+  } else if (provider === 'yahoo') {
     const yahoo = await fetchYahooHistoricalBars(symbol, timeframe as Timeframe, adjustment as AdjustmentType);
     if (yahoo.ok && yahoo.bars.length >= 5) {
       bars = yahoo.bars;
       providerLabel = yahoo.providerLabel;
       liveSource = true;
+    } else if (isCryptoSymbol(symbol)) {
+      const cryptoFallback = await fetchCryptoSpotBars(symbol, timeframe as Timeframe);
+      if (cryptoFallback.ok && cryptoFallback.bars.length >= 5) {
+        bars = cryptoFallback.bars;
+        providerLabel = cryptoFallback.providerLabel;
+        liveSource = true;
+      } else {
+        bars = generateHistoricalBars(symbol, timeframe as Timeframe, startDate, endDate, adjustment as AdjustmentType);
+        providerLabel = 'Crypto 24/7 (Local Cache Fallback)';
+        fallbackNote = yahoo.warning || cryptoFallback.warning;
+      }
     } else {
       bars = generateHistoricalBars(symbol, timeframe as Timeframe, startDate, endDate, adjustment as AdjustmentType);
       providerLabel = 'YahooProvider (Local Cache Fallback)';
@@ -562,7 +629,7 @@ app.post('/api/data/download', requireAuth, rateLimit('data', 40, 60_000), async
     }
   } else {
     bars = generateHistoricalBars(symbol, timeframe as Timeframe, startDate, endDate, adjustment as AdjustmentType);
-    providerLabel = 'MoomooProvider (Cached)';
+    providerLabel = isCryptoSymbol(symbol) ? 'Crypto 24/7 (Cached)' : 'MoomooProvider (Cached)';
     incrementMoomooQuota(1);
   }
 
@@ -586,7 +653,7 @@ app.post('/api/data/download', requireAuth, rateLimit('data', 40, 60_000), async
 
 app.post('/api/data/import-csv', requireAuth, (req: AuthedRequest, res) => {
   const schema = z.object({
-    symbol: z.string().trim().toUpperCase().min(1).max(10),
+    symbol: z.string().trim().toUpperCase().min(1).max(16),
     timeframe: z.enum(['1d', '4h', '1h', '15m', '5m', '1m']).default('1d'),
     adjustment: z.enum(['forward', 'backward', 'unadjusted']).default('forward'),
     csvText: z.string().min(10),
@@ -603,9 +670,15 @@ app.post('/api/data/import-csv', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
+  const cryptoFlag = isCryptoSymbol(parsed.data.symbol);
   db.prepare(
-    `INSERT OR IGNORE INTO symbols (symbol, name, asset_class, leverage_factor) VALUES (?, ?, 'Equity', 1)`
-  ).run(parsed.data.symbol, `${parsed.data.symbol} (CSV Imported)`);
+    `INSERT OR IGNORE INTO symbols (symbol, name, asset_class, exchange, leverage_factor) VALUES (?, ?, ?, ?, 1)`
+  ).run(
+    parsed.data.symbol,
+    `${parsed.data.symbol} (CSV Imported)`,
+    cryptoFlag ? 'Crypto' : 'Equity',
+    cryptoFlag ? 'CRYPTO' : 'US'
+  );
 
   storePriceBars(
     parsed.data.symbol,
@@ -915,6 +988,7 @@ const RunBacktestSchema = z.object({
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   initialCapital: z.number().min(1000).max(50_000_000).default(25000),
   commissionPerShare: z.number().min(0).max(1).default(0.005),
+  commissionBps: z.number().min(0).max(200).optional(),
   slippageBps: z.number().min(0).max(200).default(5),
   sameBarResolution: z.enum(['stop_first', 'target_first']).default('stop_first'),
   seed: z.number().int().default(42),
@@ -973,7 +1047,8 @@ app.post('/api/backtests', requireAuth, (req: AuthedRequest, res) => {
     barsBySymbol[sym] = loadPriceBars(sym, parsedSpec.spec.timeframe, 'forward');
   }
 
-  const spyBars = loadPriceBars('SPY', '1d', 'forward');
+  const benchSym = isCryptoUniverse(d.symbols) ? 'BTC-USD' : 'SPY';
+  const benchmarkBars = loadPriceBars(benchSym, '1d', 'forward');
   const result = runBacktest(
     {
       strategySpec: parsedSpec.spec,
@@ -982,10 +1057,11 @@ app.post('/api/backtests', requireAuth, (req: AuthedRequest, res) => {
       endDate: d.endDate,
       initialCapital: d.initialCapital,
       commissionPerShare: d.commissionPerShare,
+      commissionBps: d.commissionBps,
       slippageBps: d.slippageBps,
       sameBarResolution: d.sameBarResolution,
       seed: d.seed,
-      benchmarkBars: spyBars,
+      benchmarkBars,
     },
     barsBySymbol
   );
@@ -1121,6 +1197,7 @@ const OptimizationSchema = z.object({
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   initialCapital: z.number().min(1000).default(25000),
   commissionPerShare: z.number().min(0).default(0.005),
+  commissionBps: z.number().min(0).max(200).optional(),
   slippageBps: z.number().min(0).default(5),
   paramXName: z.string().min(1),
   xValues: z.array(z.number()).min(2).max(8),
@@ -1178,10 +1255,11 @@ app.post('/api/optimizations', requireAuth, (req: AuthedRequest, res) => {
         endDate: d.endDate,
         initialCapital: d.initialCapital,
         commissionPerShare: d.commissionPerShare,
+        commissionBps: d.commissionBps,
         slippageBps: d.slippageBps,
         sameBarResolution: 'stop_first',
         seed: 42,
-        benchmarkBars: loadPriceBars('SPY', '1d', 'forward'),
+        benchmarkBars: loadPriceBars(isCryptoUniverse(d.symbols) ? 'BTC-USD' : 'SPY', '1d', 'forward'),
       },
       paramXName: d.paramXName,
       xValues: d.xValues,
@@ -1263,6 +1341,7 @@ const ValidationSchema = z.object({
   endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   initialCapital: z.number().min(1000).default(25000),
   commissionPerShare: z.number().min(0).default(0.005),
+  commissionBps: z.number().min(0).max(200).optional(),
   slippageBps: z.number().min(0).default(5),
   mode: z.enum(['rolling', 'anchored']).default('rolling'),
   trainDays: z.number().int().min(180).max(1825).default(540),
@@ -1324,10 +1403,11 @@ app.post('/api/validations', requireAuth, (req: AuthedRequest, res) => {
         endDate: d.endDate,
         initialCapital: d.initialCapital,
         commissionPerShare: d.commissionPerShare,
+        commissionBps: d.commissionBps,
         slippageBps: d.slippageBps,
         sameBarResolution: 'stop_first',
         seed: 42,
-        benchmarkBars: loadPriceBars('SPY', '1d', 'forward'),
+        benchmarkBars: loadPriceBars(isCryptoUniverse(d.symbols) ? 'BTC-USD' : 'SPY', '1d', 'forward'),
       },
       mode: d.mode,
       trainDays: d.trainDays,
@@ -1449,9 +1529,10 @@ const RiskSimSchema = z.object({
   riskPerTradePct: z.number().min(0.1).max(20),
   entryPrice: z.number().positive(),
   stopPrice: z.number().positive(),
-  instrumentType: z.enum(['cash_equity', 'leveraged_etf']).default('cash_equity'),
+  instrumentType: z.enum(['cash_equity', 'leveraged_etf', 'crypto_spot', 'crypto_perp']).default('cash_equity'),
   leverageFactor: z.number().min(1).max(5).default(1),
   maxPositionPctEquity: z.number().min(1).max(100).default(20),
+  allowFractional: z.boolean().optional(),
   existingPositions: z
     .array(
       z.object({
@@ -1518,7 +1599,7 @@ app.get('/api/risk/portfolio', requireAuth, (_req, res) => {
 // TRADE JOURNAL
 // ============================================================================
 const JournalTradeSchema = z.object({
-  symbol: z.string().trim().toUpperCase().min(1).max(10),
+  symbol: z.string().trim().toUpperCase().min(1).max(16),
   direction: z.enum(['long', 'short']).default('long'),
   entry_time: z.string().min(4),
   exit_time: z.string().optional().nullable(),
@@ -1526,8 +1607,8 @@ const JournalTradeSchema = z.object({
   actual_entry: z.number().positive(),
   planned_exit: z.number().positive().optional().nullable(),
   actual_exit: z.number().positive().optional().nullable(),
-  planned_qty: z.number().int().positive(),
-  actual_qty: z.number().int().positive(),
+  planned_qty: z.number().positive(),
+  actual_qty: z.number().positive(),
   stop_price: z.number().positive(),
   target_price: z.number().positive().optional().nullable(),
   strategy_name: z.string().max(120).default(''),
@@ -1623,13 +1704,13 @@ app.post('/api/journal/trades', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
   const d = parsed.data;
-  const riskPerShare = Math.max(0.01, Math.abs(d.planned_entry - d.stop_price));
+  const riskPerShare = Math.max(1e-6, Math.abs(d.planned_entry - d.stop_price));
   const plannedRisk = riskPerShare * d.planned_qty;
   const realizedPnl =
     d.actual_exit != null
       ? (d.direction === 'long' ? d.actual_exit - d.actual_entry : d.actual_entry - d.actual_exit) * d.actual_qty
       : 0;
-  const rMultiple = d.actual_exit != null ? realizedPnl / Math.max(1, plannedRisk) : 0;
+  const rMultiple = d.actual_exit != null ? realizedPnl / Math.max(1e-6, plannedRisk) : 0;
 
   const ins = db
     .prepare(
@@ -1673,13 +1754,13 @@ app.put('/api/journal/trades/:id', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
   const d = parsed.data;
-  const riskPerShare = Math.max(0.01, Math.abs(d.planned_entry - d.stop_price));
+  const riskPerShare = Math.max(1e-6, Math.abs(d.planned_entry - d.stop_price));
   const plannedRisk = riskPerShare * d.planned_qty;
   const realizedPnl =
     d.actual_exit != null
       ? (d.direction === 'long' ? d.actual_exit - d.actual_entry : d.actual_entry - d.actual_exit) * d.actual_qty
       : 0;
-  const rMultiple = d.actual_exit != null ? realizedPnl / Math.max(1, plannedRisk) : 0;
+  const rMultiple = d.actual_exit != null ? realizedPnl / Math.max(1e-6, plannedRisk) : 0;
 
   db.prepare(
     `UPDATE journal_trades SET
@@ -1750,17 +1831,18 @@ app.post('/api/journal/import', requireAuth, (req: AuthedRequest, res) => {
     const symbol = col(row, 'symbol').toUpperCase();
     const actualEntry = Number(col(row, 'actual_entry') || col(row, 'entry_price'));
     const actualExit = Number(col(row, 'actual_exit') || col(row, 'exit_price'));
-    const qty = Math.max(1, Math.round(Number(col(row, 'actual_qty') || col(row, 'quantity') || '10')));
+    const rawQty = Number(col(row, 'actual_qty') || col(row, 'quantity') || '10');
+    const qty = Number.isFinite(rawQty) && rawQty > 0 ? Math.max(0.000001, rawQty) : 1;
     if (!symbol || Number.isNaN(actualEntry) || actualEntry <= 0) continue;
 
     const plannedEntry = Number(col(row, 'planned_entry')) || actualEntry;
-    const stopPrice = Number(col(row, 'stop_price')) || Number((actualEntry * 0.92).toFixed(2));
+    const stopPrice = Number(col(row, 'stop_price')) || roundPrice(actualEntry * 0.92);
     const direction = col(row, 'direction', 'long').toLowerCase() === 'short' ? 'short' : 'long';
     const pnl =
       !Number.isNaN(actualExit) && actualExit > 0
         ? (direction === 'long' ? actualExit - actualEntry : actualEntry - actualExit) * qty
         : 0;
-    const rMult = pnl / Math.max(1, Math.abs(plannedEntry - stopPrice) * qty);
+    const rMult = pnl / Math.max(1e-6, Math.abs(plannedEntry - stopPrice) * qty);
 
     ins.run(
       symbol,
@@ -1796,7 +1878,7 @@ app.post('/api/journal/import', requireAuth, (req: AuthedRequest, res) => {
 app.post('/api/scanner/run', requireAuth, (req: AuthedRequest, res) => {
   const schema = z.object({
     strategyIds: z.array(z.number().int().positive()).optional(),
-    symbols: z.array(z.string().trim().toUpperCase().min(1).max(10)).optional(),
+    symbols: z.array(z.string().trim().toUpperCase().min(1).max(16)).optional(),
   });
   const parsed = schema.safeParse(req.body ?? {});
   if (!parsed.success) {
@@ -1846,41 +1928,52 @@ app.post('/api/scanner/run', requireAuth, (req: AuthedRequest, res) => {
   const earningsMap = new Map(earningsRows.map((e) => [e.symbol.toUpperCase(), e]));
   const todayMs = Date.parse(new Date().toISOString().slice(0, 10));
 
-  // Broad-market regime context using SPY
-  const spyBars = loadPriceBars('SPY', '1d', 'forward');
-  const spyInd = spyBars.length >= 30 ? computeAllIndicators(spyBars) : null;
-  const spyLastIdx = spyBars.length - 1;
-  const spyClose = spyLastIdx >= 0 ? spyBars[spyLastIdx].close : null;
-  const spySma50 = spyInd ? spyInd.sma50[spyLastIdx] : null;
-  const spySma200 = spyInd ? spyInd.sma200[spyLastIdx] : null;
-  const spyEma9 = spyInd ? spyInd.ema9[spyLastIdx] : null;
-  const spyEma21 = spyInd ? spyInd.ema21[spyLastIdx] : null;
-  const spyAboveSma50 = spyClose !== null && spySma50 !== null ? spyClose > spySma50 : true;
-  const spyAboveSma200 = spyClose !== null && spySma200 !== null ? spyClose > spySma200 : true;
-  const spyEmaUptrend = spyEma9 !== null && spyEma21 !== null ? spyEma9 > spyEma21 : true;
-  const spyCloses = spyBars.map((b) => b.close);
-  const latestSpySma = (period: number): number | null => {
-    if (!spyInd) return null;
-    if (period === 50) return spySma50;
-    if (period === 200) return spySma200;
-    const arr = computeSMA(spyCloses, period);
-    return arr[arr.length - 1] ?? null;
+  // Broad-market regime context: SPY for equities, BTC-USD for crypto
+  const buildRegime = (benchSymbol: string) => {
+    const bBars = loadPriceBars(benchSymbol, '1d', 'forward');
+    const bInd = bBars.length >= 30 ? computeAllIndicators(bBars) : null;
+    const lastIdx = bBars.length - 1;
+    const close = lastIdx >= 0 ? bBars[lastIdx].close : null;
+    const sma50 = bInd ? bInd.sma50[lastIdx] : null;
+    const sma200 = bInd ? bInd.sma200[lastIdx] : null;
+    const ema9 = bInd ? bInd.ema9[lastIdx] : null;
+    const ema21 = bInd ? bInd.ema21[lastIdx] : null;
+    const aboveSma50 = close !== null && sma50 !== null ? close > sma50 : true;
+    const aboveSma200 = close !== null && sma200 !== null ? close > sma200 : true;
+    const emaUptrend = ema9 !== null && ema21 !== null ? ema9 > ema21 : true;
+    const bCloses = bBars.map((b) => b.close);
+    const latestBenchSma = (period: number): number | null => {
+      if (!bInd) return null;
+      if (period === 50) return sma50;
+      if (period === 200) return sma200;
+      const arr = computeSMA(bCloses, period);
+      return arr[arr.length - 1] ?? null;
+    };
+    return {
+      bars: bBars,
+      latestBenchSma,
+      regime: {
+        symbol: benchSymbol,
+        close,
+        sma50,
+        sma200,
+        aboveSma50,
+        aboveSma200,
+        emaUptrend,
+        label:
+          aboveSma200 && aboveSma50 && emaUptrend
+            ? 'Confirmed Bullish Trend'
+            : aboveSma200
+              ? 'Choppy / Pullback in Uptrend'
+              : 'Bearish / Defensive Regime',
+      },
+    };
   };
-  const spyRegime = {
-    symbol: 'SPY',
-    close: spyClose,
-    sma50: spySma50,
-    sma200: spySma200,
-    aboveSma50: spyAboveSma50,
-    aboveSma200: spyAboveSma200,
-    emaUptrend: spyEmaUptrend,
-    label:
-      spyAboveSma200 && spyAboveSma50 && spyEmaUptrend
-        ? 'Confirmed Bullish Trend'
-        : spyAboveSma200
-          ? 'Choppy / Pullback in Uptrend'
-          : 'Bearish / Defensive Regime',
-  };
+
+  const spyCtx = buildRegime('SPY');
+  const btcCtx = buildRegime('BTC-USD');
+  const spyRegime = spyCtx.regime;
+  const btcRegime = btcCtx.regime;
 
   const signals: Array<{
     symbol: string;
@@ -1917,13 +2010,19 @@ app.post('/api/scanner/run', requireAuth, (req: AuthedRequest, res) => {
     if (bars.length < 30) continue;
     const ind = computeAllIndicators(bars);
     const closes = bars.map((b) => b.close);
-    const rsInfo = sym === 'SPY' ? { rsRating: 50, rel63dPct: 0 } : computeLatestRsRating(bars, spyBars);
-    const earn = earningsMap.get(sym.toUpperCase());
+    const meta = symbolMetaMap.get(sym);
+    const symIsCrypto = meta?.asset_class === 'Crypto' || isCryptoSymbol(sym);
+    const activeBench = symIsCrypto ? btcCtx : spyCtx;
+    const rsInfo =
+      sym === activeBench.regime.symbol
+        ? { rsRating: 50, rel63dPct: 0 }
+        : computeLatestRsRating(bars, activeBench.bars);
+    const earn = symIsCrypto ? undefined : earningsMap.get(sym.toUpperCase());
     const daysToEarnings = earn
       ? Math.round((Date.parse(earn.earnings_date) - todayMs) / 86_400_000)
       : null;
     const earningsRisk =
-      daysToEarnings !== null && daysToEarnings >= 0 && daysToEarnings <= earningsBlackoutDays;
+      !symIsCrypto && daysToEarnings !== null && daysToEarnings >= 0 && daysToEarnings <= earningsBlackoutDays;
 
     const latestSma = (period: number): number | null => {
       if (period === 50) return ind.sma50[bars.length - 1];
@@ -1935,7 +2034,6 @@ app.post('/api/scanner/run', requireAuth, (req: AuthedRequest, res) => {
     const bar = bars[i];
     const prevBar = bars[i - 1];
     const change1dPct = prevBar ? ((bar.close - prevBar.close) / prevBar.close) * 100 : 0;
-    const meta = symbolMetaMap.get(sym);
 
     for (const st of stratRows) {
       const parsedSpec = parseAndValidateStrategy(st.latest_yaml || '');
@@ -2037,15 +2135,19 @@ app.post('/api/scanner/run', requireAuth, (req: AuthedRequest, res) => {
             matchedRules.push(`Tight range (${ratio.toFixed(2)}×)`);
           }
         }
-        if (r.market_above_sma !== undefined && spyClose !== null) {
-          const mSma = latestSpySma(r.market_above_sma);
-          if (mSma !== null && spyClose > mSma) {
-            matchedRules.push(`SPY > SMA ${r.market_above_sma}`);
+        if (r.market_above_sma !== undefined && activeBench.regime.close !== null) {
+          const mSma = activeBench.latestBenchSma(r.market_above_sma);
+          if (mSma !== null && activeBench.regime.close > mSma) {
+            matchedRules.push(`${activeBench.regime.symbol} > SMA ${r.market_above_sma}`);
           }
         }
         if (r.market_ema_uptrend !== undefined) {
-          if (r.market_ema_uptrend ? spyEmaUptrend : !spyEmaUptrend) {
-            matchedRules.push(r.market_ema_uptrend ? 'SPY EMA-9 > EMA-21' : 'SPY EMA-9 < EMA-21');
+          if (r.market_ema_uptrend ? activeBench.regime.emaUptrend : !activeBench.regime.emaUptrend) {
+            matchedRules.push(
+              r.market_ema_uptrend
+                ? `${activeBench.regime.symbol} EMA-9 > EMA-21`
+                : `${activeBench.regime.symbol} EMA-9 < EMA-21`
+            );
           }
         }
         if (r.min_rs_rating !== undefined && rsInfo.rsRating !== null && rsInfo.rsRating >= r.min_rs_rating) {
@@ -2093,17 +2195,20 @@ app.post('/api/scanner/run', requireAuth, (req: AuthedRequest, res) => {
               : 'NEUTRAL';
 
       const stopPct = (spec.risk.stop_loss_pct || 8) / 100;
-      const suggestedStop = Number((bar.close * (1 - stopPct)).toFixed(2));
-      const suggestedTarget = Number((bar.close * (1 + stopPct * 1.8)).toFixed(2));
+      const suggestedStop = roundPrice(bar.close * (1 - stopPct));
+      const suggestedTarget = roundPrice(bar.close * (1 + stopPct * 1.8));
       const riskBudget = (accountEquity * defaultRiskPct) / 100;
       const maxPosDollar = (accountEquity * (spec.risk.max_position_pct_equity || 20)) / 100;
-      const rawShares = Math.floor(riskBudget / Math.max(0.25, bar.close - suggestedStop));
-      const cappedShares = Math.max(1, Math.min(rawShares, Math.floor(maxPosDollar / Math.max(0.5, bar.close))));
+      const rawShares = riskBudget / Math.max(1e-6, bar.close - suggestedStop);
+      const maxShares = maxPosDollar / Math.max(1e-6, bar.close);
+      const cappedShares = symIsCrypto
+        ? floorQty(Math.min(rawShares, maxShares), true)
+        : Math.max(1, Math.floor(Math.min(rawShares, maxShares)));
 
       signals.push({
         symbol: sym,
         symbolName: meta?.name ?? sym,
-        assetClass: meta?.asset_class ?? 'Equity',
+        assetClass: meta?.asset_class ?? (symIsCrypto ? 'Crypto' : 'Equity'),
         leverageFactor: meta?.leverage_factor ?? 1,
         strategyId: st.id,
         strategyName: st.name,
@@ -2118,8 +2223,8 @@ app.post('/api/scanner/run', requireAuth, (req: AuthedRequest, res) => {
         change1dPct: Number(change1dPct.toFixed(2)),
         rsi14: ind.rsi14[i] !== null ? Number(ind.rsi14[i]!.toFixed(1)) : null,
         stochK: ind.stochK[i] !== null ? Number(ind.stochK[i]!.toFixed(1)) : null,
-        macdHist: ind.macdHist[i] !== null ? Number(ind.macdHist[i]!.toFixed(3)) : null,
-        atr14: ind.atr14[i] !== null ? Number(ind.atr14[i]!.toFixed(2)) : null,
+        macdHist: ind.macdHist[i] !== null ? Number(ind.macdHist[i]!.toFixed(4)) : null,
+        atr14: ind.atr14[i] !== null ? roundPrice(ind.atr14[i]!) : null,
         rsRating: rsInfo.rsRating,
         earningsDate: earn?.earnings_date ?? null,
         daysToEarnings,
@@ -2141,6 +2246,7 @@ app.post('/api/scanner/run', requireAuth, (req: AuthedRequest, res) => {
     defaultRiskPct,
     earningsBlackoutDays,
     spyRegime,
+    btcRegime,
     signals,
   });
 });
@@ -2157,7 +2263,7 @@ app.get('/api/earnings', requireAuth, (_req, res) => {
 
 app.post('/api/earnings', requireAuth, (req: AuthedRequest, res) => {
   const schema = z.object({
-    symbol: z.string().trim().toUpperCase().regex(/^[A-Z0-9.-]{1,10}$/, 'Invalid ticker symbol'),
+    symbol: z.string().trim().toUpperCase().regex(/^[A-Z0-9.-]{1,16}$/, 'Invalid ticker symbol'),
     earnings_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'earnings_date must be YYYY-MM-DD'),
     timing: z.enum(['BMO', 'AMC', 'TBD']).default('AMC'),
     notes: z.string().max(240).optional().default(''),
@@ -2183,7 +2289,7 @@ app.post('/api/earnings', requireAuth, (req: AuthedRequest, res) => {
 
 app.delete('/api/earnings/:symbol', requireAuth, (req: AuthedRequest, res) => {
   const sym = String(req.params.symbol || '').trim().toUpperCase();
-  if (!/^[A-Z0-9.-]{1,10}$/.test(sym)) {
+  if (!/^[A-Z0-9.-]{1,16}$/.test(sym)) {
     res.status(400).json({ error: 'Invalid symbol' });
     return;
   }
@@ -2199,7 +2305,7 @@ app.post('/api/portfolio/combine', requireAuth, (req: AuthedRequest, res) => {
         z.object({
           strategyId: z.number().int().positive(),
           weightPct: z.number().min(1).max(100),
-          symbols: z.array(z.string().min(1).max(10)).optional(),
+          symbols: z.array(z.string().min(1).max(16)).optional(),
         })
       )
       .min(2, 'Select at least 2 strategies to build a blended portfolio')
@@ -2208,6 +2314,7 @@ app.post('/api/portfolio/combine', requireAuth, (req: AuthedRequest, res) => {
     endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     initialCapital: z.number().min(1000).max(50_000_000).default(25000),
     commissionPerShare: z.number().min(0).max(1).default(0.005),
+    commissionBps: z.number().min(0).max(200).optional(),
     slippageBps: z.number().min(0).max(200).default(5),
     applyMarketRegimeGate: z.boolean().optional().default(false),
     marketRegimeSma: z.number().int().min(20).max(250).optional().default(200),
@@ -2231,7 +2338,7 @@ app.post('/api/portfolio/combine', requireAuth, (req: AuthedRequest, res) => {
     symbols: string[];
     weightPct: number;
   }> = [];
-  const allSyms = new Set<string>(['SPY']);
+  const allSyms = new Set<string>();
 
   for (const alloc of d.allocations) {
     const st = db
@@ -2261,6 +2368,10 @@ app.post('/api/portfolio/combine', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
+  const allSelectedSyms = Array.from(allSyms);
+  const benchSym = isCryptoUniverse(allSelectedSyms) ? 'BTC-USD' : 'SPY';
+  allSyms.add(benchSym);
+
   const barsBySymbol: Record<string, OHLCVBar[]> = {};
   for (const sym of allSyms) {
     barsBySymbol[sym] = loadPriceBars(sym, '1d', 'forward');
@@ -2273,13 +2384,14 @@ app.post('/api/portfolio/combine', requireAuth, (req: AuthedRequest, res) => {
       endDate: d.endDate,
       initialCapital: d.initialCapital,
       commissionPerShare: d.commissionPerShare,
+      commissionBps: d.commissionBps,
       slippageBps: d.slippageBps,
       applyMarketRegimeGate: d.applyMarketRegimeGate,
       marketRegimeSma: d.marketRegimeSma,
       applyScaleOutRunner: d.applyScaleOutRunner,
     },
     barsBySymbol,
-    barsBySymbol['SPY']
+    barsBySymbol[benchSym]
   );
 
   writeAuditLog(req.user!.username, 'portfolio.combine', 'portfolio', {
@@ -2309,7 +2421,7 @@ app.get('/api/paper-orders', requireAuth, (_req, res) => {
     const stopRiskDollar = Math.max(0, Math.abs(latestClose - po.stop_price)) * po.shares;
     return {
       ...po,
-      current_price: Number(latestClose.toFixed(2)),
+      current_price: roundPrice(latestClose),
       unrealized_pnl: Number(unrealizedPnl.toFixed(2)),
       stop_risk_dollar: Number(stopRiskDollar.toFixed(2)),
     };
@@ -2331,11 +2443,11 @@ app.post('/api/paper-orders', requireAuth, (req: AuthedRequest, res) => {
     leverage_factor: raw.leverage_factor ?? raw.leverageFactor ?? 1,
   };
   const schema = z.object({
-    symbol: z.string().trim().toUpperCase().min(1).max(10),
+    symbol: z.string().trim().toUpperCase().min(1).max(16),
     direction: z.enum(['long', 'short']).default('long'),
     strategy_name: z.string().trim().min(1).max(120).default('Manual Paper Trade'),
     entry_price: z.number().positive(),
-    shares: z.number().int().positive(),
+    shares: z.number().positive(),
     stop_price: z.number().positive(),
     target_price: z.number().positive().nullable().optional(),
     leverage_factor: z.number().min(1).max(5).default(1),
@@ -2373,7 +2485,7 @@ app.patch('/api/paper-orders/:id', requireAuth, (req: AuthedRequest, res) => {
   const schema = z.object({
     stop_price: z.number().positive().optional(),
     target_price: z.number().positive().nullable().optional(),
-    shares: z.number().int().positive().optional(),
+    shares: z.number().positive().optional(),
     current_price: z.number().positive().optional(),
   });
   const parsed = schema.safeParse(req.body);
@@ -2420,7 +2532,7 @@ app.post('/api/paper-orders/:id/close-to-journal', requireAuth, (req: AuthedRequ
   const exitPrice = parsed.data.exit_price;
   const realizedPnl =
     (po.direction === 'long' ? exitPrice - po.entry_price : po.entry_price - exitPrice) * po.shares;
-  const initialRisk = Math.max(1, Math.abs(po.entry_price - po.stop_price) * po.shares);
+  const initialRisk = Math.max(1e-6, Math.abs(po.entry_price - po.stop_price) * po.shares);
   const rMultiple = realizedPnl / initialRisk;
   const nowStr = new Date().toISOString().slice(0, 16).replace('T', ' ');
 
@@ -2485,7 +2597,7 @@ app.get('/api/analytics/correlation', requireAuth, (req, res) => {
     symbols = rawSymbols
       .split(',')
       .map((s) => s.trim().toUpperCase())
-      .filter((s) => /^[A-Z0-9.-]{1,10}$/.test(s))
+      .filter((s) => /^[A-Z0-9.-]{1,16}$/.test(s))
       .slice(0, 12);
   } else {
     symbols = (
@@ -2561,10 +2673,15 @@ app.get('/api/analytics/correlation', requireAuth, (req, res) => {
 });
 
 // ============================================================================
-// AI ASSISTANT (Gemini, xAI Grok, OpenRouter — Server-Side Only)
+// AI ASSISTANT (OmniRoute Gateway Default + Gemini, xAI Grok, OpenRouter)
 // ============================================================================
-app.get('/api/ai/providers', requireAuth, (_req, res) => {
-  res.json({ providers: getProviderStatuses() });
+app.get('/api/ai/providers', requireAuth, async (_req, res) => {
+  res.json({ providers: await getProviderStatusesWithLiveModels() });
+});
+
+app.post('/api/ai/omniroute/test', requireAuth, rateLimit('ai_probe', 20, 60_000), async (_req, res) => {
+  const probe = await probeOmniRoute(4000);
+  res.json(probe);
 });
 
 app.get('/api/ai/threads', requireAuth, (_req, res) => {
@@ -2646,8 +2763,14 @@ function buildResearchContext(strategyId?: number): string {
 
 const AIChatInputSchema = z.object({
   threadId: z.number().int().positive().optional(),
-  provider: z.enum(['gemini', 'grok', 'openrouter']).default('gemini'),
-  model: z.string().min(2).max(120).default('gemini-4-hydrogen'),
+  provider: z.enum(['omniroute', 'gemini', 'grok', 'openrouter']).default('omniroute'),
+  model: z
+    .string()
+    .trim()
+    .min(1)
+    .max(160)
+    .regex(/^[A-Za-z0-9._:/-]+$/, 'Model ID contains unsupported characters')
+    .default(getOmniRouteDefaultModel()),
   temperature: z.number().min(0).max(1.5).default(0.3),
   message: z.string().trim().min(1).max(6000),
   strategyId: z.number().int().positive().optional(),
@@ -3002,7 +3125,7 @@ app.post('/api/alerts/webhook/send-scan', requireAuth, async (req: AuthedRequest
     signals: z
       .array(
         z.object({
-          symbol: z.string().max(12),
+          symbol: z.string().max(16),
           strategyName: z.string().max(120),
           signalType: z.enum(['ENTRY', 'WATCH', 'EXIT', 'NEUTRAL']),
           lastClose: z.number(),
@@ -3106,7 +3229,7 @@ app.post('/api/backup/restore', requireAuth, (req: AuthedRequest, res) => {
          VALUES (?, ?, ?, ?, ?, ?)`
       );
       for (const s of body.symbols) {
-        if (!s?.symbol || !/^[A-Z0-9.-]{1,10}$/.test(String(s.symbol).toUpperCase())) continue;
+        if (!s?.symbol || !/^[A-Z0-9.-]{1,16}$/.test(String(s.symbol).toUpperCase())) continue;
         const r = insSym.run(
           String(s.symbol).toUpperCase(),
           String(s.name || s.symbol),
@@ -3202,7 +3325,7 @@ app.post('/api/backup/restore', requireAuth, (req: AuthedRequest, res) => {
           String(po.entry_date),
           Number(po.entry_price) || 1,
           Number(po.current_price) || Number(po.entry_price) || 1,
-          Math.max(1, Math.round(Number(po.shares) || 1)),
+          Math.max(0.000001, Number(po.shares) || 1),
           Number(po.stop_price) || 1,
           po.target_price !== null && po.target_price !== undefined ? Number(po.target_price) : null,
           Number(po.leverage_factor) || 1,
@@ -3273,6 +3396,621 @@ app.post('/api/backup/restore', requireAuth, (req: AuthedRequest, res) => {
 app.get('/api/audit-logs', requireAuth, (_req, res) => {
   const logs = db.prepare(`SELECT * FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT 40`).all();
   res.json({ logs });
+});
+
+// ============================================================================
+// CRYPTO SMART MONEY TRACKER (LIVE DERIVATIVES, WHALE TAPE, FLOWS & WALLETS)
+// ============================================================================
+const SmartWalletCreateSchema = z.object({
+  label: z.string().trim().min(2, 'Wallet label must be at least 2 characters').max(80),
+  chain: z.enum(['BTC', 'ETH', 'BASE', 'ARB', 'BSC', 'SOL', 'HYPERLIQUID']),
+  address: z.string().trim().min(26).max(90),
+  category: z
+    .enum(['Whale', 'Exchange Reserve', 'Market Maker', 'Smart Trader', 'Fund / Treasury', 'Custom'])
+    .default('Whale'),
+  notes: z.string().trim().max(400).default(''),
+  syncNow: z.boolean().optional().default(true),
+});
+
+const SmartWalletUpdateSchema = z.object({
+  label: z.string().trim().min(2).max(80).optional(),
+  category: z
+    .enum(['Whale', 'Exchange Reserve', 'Market Maker', 'Smart Trader', 'Fund / Treasury', 'Custom'])
+    .optional(),
+  notes: z.string().trim().max(400).optional(),
+});
+
+function serializeWalletRow(row: any) {
+  const chain = row.chain as WalletChain;
+  return {
+    id: row.id,
+    label: row.label,
+    chain,
+    address: row.address,
+    category: row.category,
+    notes: row.notes || '',
+    lastNativeBalance: row.last_native_balance ?? null,
+    prevNativeBalance: row.prev_native_balance ?? null,
+    lastUsdValue: row.last_usd_value ?? null,
+    prevUsdValue: row.prev_usd_value ?? null,
+    hyperliquidEquityUsd: row.hyperliquid_equity_usd ?? null,
+    openPerpCount: Number(row.open_perp_count || 0),
+    netFlowLabel: row.net_flow_label || 'Unchecked',
+    provider: row.provider || '',
+    lastCheckedAt: row.last_checked_at || null,
+    explorerUrl: buildExplorerUrl(chain, row.address),
+  };
+}
+
+function persistWalletSnapshot(walletId: number, existing: any, snap: Awaited<ReturnType<typeof fetchWalletLiveActivity>>['snapshot']) {
+  const prevNative =
+    existing?.last_native_balance !== null && existing?.last_native_balance !== undefined
+      ? existing.last_native_balance
+      : snap.nativeBalance;
+  const prevUsd =
+    existing?.last_usd_value !== null && existing?.last_usd_value !== undefined
+      ? existing.last_usd_value
+      : snap.usdValue;
+
+  db.prepare(
+    `UPDATE smart_money_wallets
+     SET prev_native_balance = ?,
+         last_native_balance = ?,
+         prev_usd_value = ?,
+         last_usd_value = ?,
+         hyperliquid_equity_usd = ?,
+         open_perp_count = ?,
+         net_flow_label = ?,
+         provider = ?,
+         last_checked_at = ?
+     WHERE id = ?`
+  ).run(
+    prevNative,
+    snap.nativeBalance,
+    prevUsd,
+    snap.usdValue,
+    snap.hyperliquidEquityUsd,
+    snap.openPerpCount,
+    snap.netFlowLabel,
+    snap.provider,
+    snap.checkedAt,
+    walletId
+  );
+}
+
+app.get('/api/smart-money/radar', requireAuth, rateLimit('smart-money', 60, 60_000), async (req, res) => {
+  try {
+    const rawCoins = typeof req.query.coins === 'string' ? req.query.coins : '';
+    const coins = rawCoins
+      ? rawCoins
+          .split(',')
+          .map((c) => c.trim())
+          .filter(Boolean)
+      : undefined;
+    const radar = await fetchSmartMoneyRadar(coins);
+    res.json(radar);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to fetch live smart money derivatives radar.',
+    });
+  }
+});
+
+app.get('/api/smart-money/memecoins', requireAuth, rateLimit('smart-money', 60, 60_000), async (req, res) => {
+  try {
+    const rawChain = typeof req.query.chain === 'string' ? req.query.chain.trim().toLowerCase() : 'all';
+    const allowedChains = new Set(['all', 'solana', 'base', 'ethereum', 'bsc', 'arbitrum']);
+    const chain = allowedChains.has(rawChain) ? rawChain : 'all';
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (rawQuery.length > 48 || (rawQuery.length > 0 && !/^[A-Za-z0-9 _.-]+$/.test(rawQuery))) {
+      res.status(400).json({ error: 'Search query must be 1–48 alphanumeric characters.' });
+      return;
+    }
+    const data = await fetchMemecoinRadar(chain, rawQuery);
+    res.json(data);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to fetch live memecoin smart money radar.',
+    });
+  }
+});
+
+app.get('/api/smart-money/whale-tape', requireAuth, rateLimit('smart-money', 90, 60_000), async (req, res) => {
+  try {
+    const symbol = typeof req.query.symbol === 'string' && req.query.symbol.trim() ? req.query.symbol.trim() : 'BTC-USD';
+    const minUsdRaw = Number(req.query.minUsd);
+    const minUsd = Number.isFinite(minUsdRaw) && minUsdRaw >= 1000 ? minUsdRaw : 10000;
+    const tape = await fetchWhaleTape(symbol, minUsd);
+    res.json(tape);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to fetch live whale spot tape.',
+    });
+  }
+});
+
+app.get('/api/smart-money/flows', requireAuth, rateLimit('smart-money', 45, 60_000), async (_req, res) => {
+  try {
+    const flows = await fetchOnChainFlows();
+    res.json(flows);
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to fetch live DeFiLlama capital flows.',
+    });
+  }
+});
+
+app.get('/api/smart-money/wallets', requireAuth, (_req, res) => {
+  const rows = db
+    .prepare(`SELECT * FROM smart_money_wallets ORDER BY COALESCE(last_usd_value, 0) DESC, id ASC`)
+    .all() as any[];
+  res.json({ wallets: rows.map(serializeWalletRow) });
+});
+
+app.post('/api/smart-money/wallets', requireAuth, rateLimit('smart-money', 30, 60_000), async (req: AuthedRequest, res) => {
+  const parsed = SmartWalletCreateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid wallet input.' });
+    return;
+  }
+  const d = parsed.data;
+  if (!isValidWalletAddress(d.chain, d.address)) {
+    res.status(400).json({
+      error: `Invalid ${d.chain} address format. ${
+        d.chain === 'BTC'
+          ? 'Expected a bc1..., 1..., or 3... Bitcoin address.'
+          : d.chain === 'SOL'
+          ? 'Expected a Base58 Solana public key (32–44 chars).'
+          : 'Expected a 0x... 42-character EVM / Hyperliquid address.'
+      }`,
+    });
+    return;
+  }
+
+  try {
+    const ins = db
+      .prepare(
+        `INSERT INTO smart_money_wallets (label, chain, address, category, notes)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(d.label, d.chain, d.address, d.category, d.notes);
+    const id = Number(ins.lastInsertRowid);
+    let row = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(id) as any;
+
+    if (d.syncNow) {
+      try {
+        const activity = await fetchWalletLiveActivity(id, d.chain, d.address, d.label);
+        persistWalletSnapshot(id, row, activity.snapshot);
+        row = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(id) as any;
+      } catch {
+        // Keep newly added wallet saved even if upstream explorer is transiently busy
+      }
+    }
+
+    writeAuditLog(req.user!.username, 'smart_money.wallet_add', String(id), { chain: d.chain, label: d.label });
+    res.status(201).json({ wallet: serializeWalletRow(row) });
+  } catch (err: any) {
+    if (String(err?.message || '').includes('UNIQUE')) {
+      res.status(409).json({ error: 'This wallet address is already in your watchlist for that chain.' });
+      return;
+    }
+    res.status(500).json({ error: 'Unable to save wallet.' });
+  }
+});
+
+app.patch('/api/smart-money/wallets/:id', requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Invalid wallet ID.' });
+    return;
+  }
+  const existing = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(id) as any;
+  if (!existing) {
+    res.status(404).json({ error: 'Wallet not found.' });
+    return;
+  }
+  const parsed = SmartWalletUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid update input.' });
+    return;
+  }
+  const d = parsed.data;
+  db.prepare(
+    `UPDATE smart_money_wallets
+     SET label = ?, category = ?, notes = ?
+     WHERE id = ?`
+  ).run(d.label ?? existing.label, d.category ?? existing.category, d.notes ?? existing.notes, id);
+
+  const updated = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(id) as any;
+  res.json({ wallet: serializeWalletRow(updated) });
+});
+
+app.delete('/api/smart-money/wallets/:id', requireAuth, (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Invalid wallet ID.' });
+    return;
+  }
+  const info = db.prepare(`DELETE FROM smart_money_wallets WHERE id = ?`).run(id);
+  if (info.changes === 0) {
+    res.status(404).json({ error: 'Wallet not found.' });
+    return;
+  }
+  writeAuditLog(req.user!.username, 'smart_money.wallet_delete', String(id));
+  res.json({ ok: true });
+});
+
+app.get('/api/smart-money/wallets/:id/activity', requireAuth, rateLimit('smart-money', 60, 60_000), async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Invalid wallet ID.' });
+    return;
+  }
+  const row = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(id) as any;
+  if (!row) {
+    res.status(404).json({ error: 'Wallet not found.' });
+    return;
+  }
+  try {
+    const activity = await fetchWalletLiveActivity(row.id, row.chain as WalletChain, row.address, row.label);
+    persistWalletSnapshot(row.id, row, activity.snapshot);
+    const refreshed = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(row.id) as any;
+    res.json({ ...activity, wallet: serializeWalletRow(refreshed) });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to inspect live wallet activity.',
+    });
+  }
+});
+
+app.post('/api/smart-money/wallets/refresh-all', requireAuth, rateLimit('smart-money', 20, 60_000), async (_req, res) => {
+  const rows = db.prepare(`SELECT * FROM smart_money_wallets ORDER BY id ASC`).all() as any[];
+  const warnings: string[] = [];
+
+  // Process in bounded batches of 3 to avoid triggering public RPC rate limits
+  for (let i = 0; i < rows.length; i += 3) {
+    const batch = rows.slice(i, i + 3);
+    await Promise.all(
+      batch.map(async (row) => {
+        try {
+          const act = await fetchWalletLiveActivity(row.id, row.chain as WalletChain, row.address, row.label);
+          persistWalletSnapshot(row.id, row, act.snapshot);
+          if (act.snapshot.warning) {
+            warnings.push(`${row.label}: ${act.snapshot.warning}`);
+          }
+        } catch (err) {
+          warnings.push(`${row.label}: ${err instanceof Error ? err.message : 'refresh error'}`);
+        }
+      })
+    );
+  }
+
+  const updated = db
+    .prepare(`SELECT * FROM smart_money_wallets ORDER BY COALESCE(last_usd_value, 0) DESC, id ASC`)
+    .all() as any[];
+  res.json({ wallets: updated.map(serializeWalletRow), warnings, refreshedAt: new Date().toISOString() });
+});
+
+// Live Multi-Chain Copy-Trade Signal Detection
+app.get('/api/smart-money/signals', requireAuth, (_req, res) => {
+  const rows = db
+    .prepare(`SELECT * FROM smart_money_signals ORDER BY detected_at DESC, confidence_score DESC LIMIT 40`)
+    .all() as any[];
+  res.json({
+    signals: rows.map((r) => ({
+      id: r.id,
+      signalKey: r.signal_key,
+      chain: r.chain,
+      symbol: r.symbol,
+      walletId: r.wallet_id,
+      walletLabel: r.wallet_label,
+      action: r.action,
+      direction: r.direction,
+      notionalUsd: Number(r.notional_usd || 0),
+      referencePrice: Number(r.reference_price || 0),
+      confidenceScore: Number(r.confidence_score || 50),
+      rationale: r.rationale || '',
+      txHash: r.tx_hash || '',
+      detectedAt: r.detected_at,
+    })),
+  });
+});
+
+app.post('/api/smart-money/signals/detect', requireAuth, rateLimit('smart-money', 25, 60_000), async (_req, res) => {
+  try {
+    const wallets = db
+      .prepare(`SELECT id, label, chain, address, category FROM smart_money_wallets ORDER BY id ASC`)
+      .all() as Array<{ id: number; label: string; chain: WalletChain; address: string; category: string }>;
+
+    const result = await detectLiveSmartMoneySignals(wallets);
+
+    const upsert = db.prepare(`
+      INSERT INTO smart_money_signals (
+        signal_key, chain, symbol, wallet_id, wallet_label, action, direction,
+        notional_usd, reference_price, confidence_score, rationale, tx_hash, detected_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(signal_key) DO UPDATE SET
+        notional_usd = excluded.notional_usd,
+        reference_price = excluded.reference_price,
+        confidence_score = excluded.confidence_score,
+        rationale = excluded.rationale,
+        detected_at = excluded.detected_at
+    `);
+    const tx = db.transaction(() => {
+      for (const s of result.signals) {
+        upsert.run(
+          s.signalKey,
+          s.chain,
+          s.symbol,
+          s.walletId,
+          s.walletLabel,
+          s.action,
+          s.direction,
+          s.notionalUsd,
+          s.referencePrice,
+          s.confidenceScore,
+          s.rationale,
+          s.txHash,
+          s.detectedAt
+        );
+      }
+    });
+    tx();
+
+    const persisted = db
+      .prepare(`SELECT * FROM smart_money_signals ORDER BY detected_at DESC, confidence_score DESC LIMIT 40`)
+      .all() as any[];
+
+    res.json({
+      scannedAt: result.scannedAt,
+      checkedChains: result.checkedChains,
+      newlyDetected: result.signals.length,
+      signals: persisted.map((r) => ({
+        id: r.id,
+        signalKey: r.signal_key,
+        chain: r.chain,
+        symbol: r.symbol,
+        walletId: r.wallet_id,
+        walletLabel: r.wallet_label,
+        action: r.action,
+        direction: r.direction,
+        notionalUsd: Number(r.notional_usd || 0),
+        referencePrice: Number(r.reference_price || 0),
+        confidenceScore: Number(r.confidence_score || 50),
+        rationale: r.rationale || '',
+        txHash: r.tx_hash || '',
+        detectedAt: r.detected_at,
+      })),
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to scan multi-chain smart money signals.',
+    });
+  }
+});
+
+function loadSmartMoneyHistoryFromDb(symbol: string): SmartMoneyHistoryPoint[] {
+  const rows = db
+    .prepare(
+      `SELECT date, funding_apr_pct, top_trader_ls, crowd_ls, taker_buy_pct, stablecoin_supply_usd, stablecoin_7d_flow_usd
+       FROM smart_money_history WHERE symbol = ? ORDER BY date ASC`
+    )
+    .all(symbol.toUpperCase()) as any[];
+  return rows.map((r) => ({
+    date: r.date,
+    fundingAprPct: r.funding_apr_pct ?? null,
+    topTraderLs: r.top_trader_ls ?? null,
+    crowdLs: r.crowd_ls ?? null,
+    takerBuyPct: r.taker_buy_pct ?? null,
+    stablecoinSupplyUsd: r.stablecoin_supply_usd ?? null,
+    stablecoin7dFlowUsd: r.stablecoin_7d_flow_usd ?? null,
+  }));
+}
+
+async function syncSmartMoneyHistoryToDb(symbol: string) {
+  const fetched = await fetchHistoricalSmartMoneySeries(symbol);
+  const upsert = db.prepare(`
+    INSERT INTO smart_money_history (
+      symbol, date, funding_apr_pct, top_trader_ls, crowd_ls, taker_buy_pct,
+      stablecoin_supply_usd, stablecoin_7d_flow_usd, source, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    ON CONFLICT(symbol, date) DO UPDATE SET
+      funding_apr_pct = COALESCE(excluded.funding_apr_pct, smart_money_history.funding_apr_pct),
+      top_trader_ls = COALESCE(excluded.top_trader_ls, smart_money_history.top_trader_ls),
+      crowd_ls = COALESCE(excluded.crowd_ls, smart_money_history.crowd_ls),
+      taker_buy_pct = COALESCE(excluded.taker_buy_pct, smart_money_history.taker_buy_pct),
+      stablecoin_supply_usd = COALESCE(excluded.stablecoin_supply_usd, smart_money_history.stablecoin_supply_usd),
+      stablecoin_7d_flow_usd = COALESCE(excluded.stablecoin_7d_flow_usd, smart_money_history.stablecoin_7d_flow_usd),
+      source = excluded.source,
+      updated_at = datetime('now')
+  `);
+  const sourceLabel = fetched.sources.join(' + ') || 'Live Sync';
+  const tx = db.transaction(() => {
+    for (const pt of fetched.points) {
+      upsert.run(
+        fetched.symbol,
+        pt.date,
+        pt.fundingAprPct,
+        pt.topTraderLs,
+        pt.crowdLs,
+        pt.takerBuyPct,
+        pt.stablecoinSupplyUsd,
+        pt.stablecoin7dFlowUsd,
+        sourceLabel
+      );
+    }
+  });
+  tx();
+
+  // Best-effort live spot OHLCV refresh so price bars match real live history dates
+  try {
+    const liveSpot = await fetchCryptoSpotBars(fetched.symbol, '1d');
+    if (liveSpot.ok && liveSpot.bars.length >= 30) {
+      storePriceBars(fetched.symbol, '1d', 'forward', liveSpot.bars, liveSpot.providerLabel);
+    }
+  } catch {
+    // Keep cached OHLCV bars if live spot exchange is transiently busy
+  }
+
+  return fetched;
+}
+
+app.post('/api/smart-money/history/sync', requireAuth, rateLimit('smart-money', 25, 60_000), async (req, res) => {
+  const symbolRaw = typeof req.body?.symbol === 'string' ? req.body.symbol.trim().toUpperCase() : 'BTC-USD';
+  if (!/^[A-Z0-9-]{2,16}$/.test(symbolRaw)) {
+    res.status(400).json({ error: 'Invalid crypto symbol format.' });
+    return;
+  }
+  try {
+    const fetched = await syncSmartMoneyHistoryToDb(symbolRaw);
+    res.json({
+      symbol: fetched.symbol,
+      syncedDays: fetched.points.length,
+      sources: fetched.sources,
+      warnings: fetched.warnings,
+    });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to sync historical smart money series.',
+    });
+  }
+});
+
+const SignalBacktestInputSchema = z.object({
+  symbol: z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{2,16}$/).default('BTC-USD'),
+  baseTrigger: z.enum(['ema_trend', 'donchian_breakout', 'rsi_pullback', 'smart_money_only']).default('ema_trend'),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default('2024-01-01'),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default('2026-12-31'),
+  initialCapital: z.number().min(500).max(10_000_000).default(25000),
+  positionPctEquity: z.number().min(5).max(100).default(40),
+  stopLossPct: z.number().min(1).max(40).default(7),
+  takeProfitPct: z.number().min(2).max(150).default(20),
+  trailingStopPct: z.number().min(0).max(40).default(8),
+  maxHoldBars: z.number().int().min(2).max(180).default(21),
+  commissionBps: z.number().min(0).max(100).default(10),
+  slippageBps: z.number().min(0).max(150).default(15),
+  executionDelayBars: z.number().int().min(1).max(3).default(1),
+  maxFundingAprPct: z.number().min(-50).max(200).nullable().default(30),
+  minFundingSqueezeBonus: z.boolean().default(true),
+  minTopTraderLs: z.number().min(0.3).max(4).nullable().default(null),
+  requireTopAboveCrowd: z.boolean().default(false),
+  minTakerBuyPct: z.number().min(30).max(80).nullable().default(null),
+  requireStablecoinInflow: z.boolean().default(true),
+  forceSync: z.boolean().optional().default(false),
+});
+
+app.post('/api/smart-money/backtest/signal', requireAuth, rateLimit('smart-money', 30, 60_000), async (req, res) => {
+  const parsed = SignalBacktestInputSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid Smart Money backtest input.' });
+    return;
+  }
+  const cfg = parsed.data;
+  const symbol = cfg.symbol.includes('-') ? cfg.symbol : `${cfg.symbol}-USD`;
+
+  try {
+    let history = loadSmartMoneyHistoryFromDb(symbol);
+    let syncSources: string[] = [];
+    if (cfg.forceSync || history.length < 30) {
+      const synced = await syncSmartMoneyHistoryToDb(symbol);
+      syncSources = synced.sources;
+      history = loadSmartMoneyHistoryFromDb(symbol);
+    }
+
+    const bars = loadPriceBars(symbol, '1d', 'forward');
+    const result = runSmartMoneySignalBacktest(bars, history, { ...cfg, symbol });
+    res.json({ result, syncSources });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to execute Smart Money signal backtest.',
+    });
+  }
+});
+
+const WalletCopyReplayInputSchema = z.object({
+  walletId: z.number().int().positive(),
+  symbol: z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{2,16}$/).optional(),
+  initialCapital: z.number().min(500).max(10_000_000).default(25000),
+  positionPctEquity: z.number().min(5).max(100).default(30),
+  stopLossPct: z.number().min(1).max(40).default(7),
+  takeProfitPct: z.number().min(2).max(150).default(20),
+  trailingStopPct: z.number().min(0).max(40).default(8),
+  maxHoldBars: z.number().int().min(2).max(180).default(14),
+  executionDelayBars: z.number().int().min(0).max(3).default(1),
+  copySlippageBps: z.number().min(0).max(200).default(20),
+  commissionBps: z.number().min(0).max(100).default(10),
+  minEventUsd: z.number().min(1000).max(50_000_000).default(50000),
+  followShorts: z.boolean().default(true),
+  mirrorWalletExits: z.boolean().default(true),
+});
+
+app.post('/api/smart-money/backtest/wallet-copy', requireAuth, rateLimit('smart-money', 25, 60_000), async (req, res) => {
+  const parsed = WalletCopyReplayInputSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid wallet copy-replay input.' });
+    return;
+  }
+  const d = parsed.data;
+  const wallet = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(d.walletId) as any;
+  if (!wallet) {
+    res.status(404).json({ error: 'Watched wallet not found.' });
+    return;
+  }
+
+  const defaultSym =
+    wallet.chain === 'BTC'
+      ? 'BTC-USD'
+      : wallet.chain === 'SOL'
+      ? 'SOL-USD'
+      : wallet.chain === 'BSC'
+      ? 'BNB-USD'
+      : 'ETH-USD';
+  const symbol = d.symbol ? (d.symbol.includes('-') ? d.symbol : `${d.symbol}-USD`) : defaultSym;
+
+  try {
+    const extracted = await fetchWalletHistoricalEvents(
+      wallet.chain as WalletChain,
+      wallet.address,
+      wallet.category,
+      symbol
+    );
+
+    // Ensure up-to-date live OHLCV bars for accurate copy-trade fill replay
+    try {
+      const liveSpot = await fetchCryptoSpotBars(symbol, '1d');
+      if (liveSpot.ok && liveSpot.bars.length >= 30) {
+        storePriceBars(symbol, '1d', 'forward', liveSpot.bars, liveSpot.providerLabel);
+      }
+    } catch {
+      // Fallback to local SQLite cache
+    }
+    const bars = loadPriceBars(symbol, '1d', 'forward');
+
+    const result = runWalletCopyReplayBacktest(bars, extracted.events, {
+      walletLabel: wallet.label,
+      chain: wallet.chain,
+      symbol,
+      initialCapital: d.initialCapital,
+      positionPctEquity: d.positionPctEquity,
+      stopLossPct: d.stopLossPct,
+      takeProfitPct: d.takeProfitPct,
+      trailingStopPct: d.trailingStopPct,
+      maxHoldBars: d.maxHoldBars,
+      executionDelayBars: d.executionDelayBars,
+      copySlippageBps: d.copySlippageBps,
+      commissionBps: d.commissionBps,
+      minEventUsd: d.minEventUsd,
+      followShorts: d.followShorts,
+      mirrorWalletExits: d.mirrorWalletExits,
+    });
+    result.warnings.push(...extracted.warnings);
+
+    res.json({ result, eventSource: extracted.source, recentEvents: extracted.events.slice(-15).reverse() });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Unable to replay wallet copy-trade history.',
+    });
+  }
 });
 
 // Return clean JSON 404 for unknown API routes instead of falling through to SPA HTML
@@ -3384,14 +4122,15 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, HOST, () => {
     console.log(`ApexSwing Lab running at http://localhost:${PORT}`);
-    // Populate initial market data & strategies asynchronously right after binding
-    setImmediate(() => {
+    // Let immediate health checks and Vite middleware settle before running background seed
+    const seedTimer = setTimeout(() => {
       try {
         ensureSeeded();
       } catch (err) {
         console.error('Background database seeding failed:', err);
       }
-    });
+    }, 300);
+    seedTimer.unref();
   });
 
   let shuttingDown = false;

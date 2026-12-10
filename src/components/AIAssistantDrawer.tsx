@@ -10,14 +10,21 @@ import {
   CheckCircle2,
   Sparkles,
   ShieldAlert,
+  RefreshCw,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
+type AIProviderId = 'omniroute' | 'gemini' | 'grok' | 'openrouter';
+
 interface ProviderMeta {
-  id: 'gemini' | 'grok' | 'openrouter';
+  id: AIProviderId;
   name: string;
   configured: boolean;
   envVar: string;
+  baseUrl?: string;
+  reachable?: boolean;
+  liveModelCount?: number;
+  statusMessage?: string;
   models: Array<{ id: string; label: string }>;
 }
 
@@ -65,8 +72,10 @@ export function AIAssistantPanel({
   activeContext,
 }: AIAssistantPanelProps) {
   const qc = useQueryClient();
-  const [provider, setProvider] = useState<'gemini' | 'grok' | 'openrouter'>('gemini');
-  const [model, setModel] = useState('gemini-4-hydrogen');
+  const [provider, setProvider] = useState<AIProviderId>('omniroute');
+  const [model, setModel] = useState('auto');
+  const [customModelMode, setCustomModelMode] = useState(false);
+  const [customModelId, setCustomModelId] = useState('');
   const [temperature, setTemperature] = useState(0.3);
   const [activeThreadId, setActiveThreadId] = useState<number | null>(null);
   const [input, setInput] = useState('');
@@ -92,12 +101,14 @@ export function AIAssistantPanel({
 
   const providers = providersQuery.data?.providers ?? [];
   const selectedProviderMeta = providers.find((p) => p.id === provider);
+  const effectiveModel = provider === 'omniroute' && customModelMode && customModelId.trim() ? customModelId.trim() : model;
 
   useEffect(() => {
+    if (customModelMode && provider === 'omniroute') return;
     if (selectedProviderMeta && !selectedProviderMeta.models.some((m) => m.id === model)) {
-      setModel(selectedProviderMeta.models[0]?.id || 'gemini-4-hydrogen');
+      setModel(selectedProviderMeta.models[0]?.id || (provider === 'omniroute' ? 'auto' : 'gemini-4-hydrogen'));
     }
-  }, [provider, selectedProviderMeta, model]);
+  }, [provider, selectedProviderMeta, model, customModelMode]);
 
   const sendMutation = useMutation({
     mutationFn: (payload: { message: string; forceDraft: boolean }) =>
@@ -106,9 +117,10 @@ export function AIAssistantPanel({
         body: JSON.stringify({
           threadId: activeThreadId ?? undefined,
           provider,
-          model,
+          model: effectiveModel,
           temperature,
           message: payload.message,
+          strategyId: activeContext?.strategyId ?? undefined,
           draftStrategyMode: payload.forceDraft,
         }),
       }),
@@ -136,7 +148,7 @@ export function AIAssistantPanel({
         body: JSON.stringify({
           specYaml,
           status: 'Draft',
-          changeNotes: `AI-assisted draft (${provider}/${model})`,
+          changeNotes: `AI-assisted draft (${provider}/${effectiveModel})`,
         }),
       }),
     onSuccess: () => {
@@ -223,7 +235,7 @@ export function AIAssistantPanel({
       {/* Mobile Compact Model Summary Strip (expands Provider/Model/Temp on tap) */}
       <div className="sm:hidden px-4 py-2 border-b border-slate-800/90 bg-[#0B0F17]/60 flex items-center justify-between gap-2 text-xs">
         <span className="font-mono text-slate-300 truncate">
-          {provider} · {model} · T={temperature.toFixed(1)}
+          {provider} · {effectiveModel} · T={temperature.toFixed(1)}
         </span>
         <button
           type="button"
@@ -247,19 +259,31 @@ export function AIAssistantPanel({
           <select
             id="ai-provider-select"
             value={provider}
-            onChange={(e) => setProvider(e.target.value as 'gemini' | 'grok' | 'openrouter')}
+            onChange={(e) => {
+              const next = e.target.value as AIProviderId;
+              setProvider(next);
+              if (next !== 'omniroute') setCustomModelMode(false);
+            }}
             className="w-full h-9 px-2.5 rounded-lg bg-[#111827] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
           >
             {(providers.length > 0
               ? providers
-              : [
-                  { id: 'gemini', name: 'Google Gemini', configured: true, envVar: 'GEMINI_API_KEY', models: [] },
+              : ([
+                  { id: 'omniroute', name: 'OmniRoute Gateway', configured: true, envVar: 'OMNIROUTE_BASE_URL', models: [] },
+                  { id: 'gemini', name: 'Google Gemini', configured: false, envVar: 'GEMINI_API_KEY', models: [] },
                   { id: 'grok', name: 'xAI Grok', configured: false, envVar: 'XAI_API_KEY', models: [] },
                   { id: 'openrouter', name: 'OpenRouter', configured: false, envVar: 'OPENROUTER_API_KEY', models: [] },
-                ]
+                ] as ProviderMeta[])
             ).map((p) => (
               <option key={p.id} value={p.id}>
-                {p.name} {p.configured ? '(Ready)' : '(Key Not Set)'}
+                {p.name}{' '}
+                {p.id === 'omniroute'
+                  ? p.reachable
+                    ? `(Connected · ${p.liveModelCount ?? p.models.length})`
+                    : '(Container Offline)'
+                  : p.configured
+                    ? '(Ready)'
+                    : '(Key Not Set)'}
               </option>
             ))}
           </select>
@@ -267,19 +291,28 @@ export function AIAssistantPanel({
 
         <div>
           <label htmlFor="ai-model-select" className="block text-[11px] font-medium text-slate-400 mb-1">
-            Model
+            Model / Combo
           </label>
           <select
             id="ai-model-select"
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
+            value={customModelMode && provider === 'omniroute' ? '__custom__' : model}
+            onChange={(e) => {
+              if (e.target.value === '__custom__') {
+                setCustomModelMode(true);
+                if (!customModelId) setCustomModelId(model);
+              } else {
+                setCustomModelMode(false);
+                setModel(e.target.value);
+              }
+            }}
             className="w-full h-9 px-2.5 rounded-lg bg-[#111827] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
           >
-            {(selectedProviderMeta?.models ?? [{ id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' }]).map((m) => (
+            {(selectedProviderMeta?.models ?? [{ id: 'auto', label: 'OmniRoute Auto / Default Combo' }]).map((m) => (
               <option key={m.id} value={m.id}>
                 {m.label}
               </option>
             ))}
+            {provider === 'omniroute' && <option value="__custom__">Custom model or combo ID...</option>}
           </select>
         </div>
 
@@ -299,6 +332,43 @@ export function AIAssistantPanel({
             className="w-full accent-blue-500 h-9"
           />
         </div>
+
+        {provider === 'omniroute' && customModelMode && (
+          <div className="sm:col-span-3">
+            <label htmlFor="ai-custom-model" className="block text-[11px] font-medium text-slate-400 mb-1">
+              Custom OmniRoute Model or Combo Alias
+            </label>
+            <input
+              id="ai-custom-model"
+              type="text"
+              value={customModelId}
+              onChange={(e) => setCustomModelId(e.target.value)}
+              placeholder="e.g. auto, claude-sonnet-4-5, openai/gpt-4o, combo/research"
+              className="w-full h-9 px-2.5 rounded-lg bg-[#111827] border border-slate-700 font-mono text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+          </div>
+        )}
+
+        {provider === 'omniroute' && selectedProviderMeta && (
+          <div className="sm:col-span-3 flex items-center justify-between gap-2 pt-1 text-[11px] text-slate-400">
+            <span className="truncate font-mono">
+              <span className={selectedProviderMeta.reachable ? 'text-emerald-400' : 'text-amber-300'}>
+                {selectedProviderMeta.reachable ? '● Online' : '○ Waiting for container'}
+              </span>
+              {' · '}
+              {selectedProviderMeta.baseUrl || 'http://127.0.0.1:20128/v1'}
+            </span>
+            <button
+              type="button"
+              disabled={providersQuery.isFetching}
+              onClick={() => providersQuery.refetch()}
+              className="h-7 px-2 inline-flex items-center gap-1 rounded border border-slate-700 bg-[#111827] hover:bg-slate-800 text-slate-300 cursor-pointer shrink-0 whitespace-nowrap"
+            >
+              <RefreshCw className={`w-3 h-3 ${providersQuery.isFetching ? 'animate-spin' : ''}`} />
+              <span>Refresh Models</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Active Workspace Context Strip */}
@@ -466,7 +536,7 @@ export function AIAssistantPanel({
 
             {sendMutation.isPending && (
               <div className="p-3.5 rounded-lg bg-[#111827] border border-slate-800 text-xs text-slate-400">
-                Querying {provider} ({model})...
+                Querying {provider} ({effectiveModel})...
               </div>
             )}
 

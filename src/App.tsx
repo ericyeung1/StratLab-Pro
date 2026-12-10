@@ -9,6 +9,7 @@ import { GUIDED_TOUR_STEPS } from './lib/helpContent';
 import { DashboardPage } from './pages/DashboardPage';
 
 const ScannerPage = lazy(() => import('./pages/ScannerPage').then((m) => ({ default: m.ScannerPage })));
+const SmartMoneyPage = lazy(() => import('./pages/SmartMoneyPage').then((m) => ({ default: m.SmartMoneyPage })));
 const MarketDataPage = lazy(() => import('./pages/MarketDataPage').then((m) => ({ default: m.MarketDataPage })));
 const StrategyLibraryPage = lazy(() => import('./pages/StrategyLibraryPage').then((m) => ({ default: m.StrategyLibraryPage })));
 const BacktestPage = lazy(() => import('./pages/BacktestPage').then((m) => ({ default: m.BacktestPage })));
@@ -153,6 +154,9 @@ function MainApp() {
                 onOpenSymbolChart={openSymbolChart}
                 onNavigateJournal={() => setActivePage('journal')}
               />
+            )}
+            {activePage === 'smart-money' && (
+              <SmartMoneyPage onOpenSymbolChart={openSymbolChart} onOpenBlotter={openPaperBlotter} />
             )}
             {activePage === 'market-data' && <MarketDataPage initialSymbol={selectedSymbol} />}
             {activePage === 'strategies' && (

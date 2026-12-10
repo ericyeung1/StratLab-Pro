@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { runBacktest } from '../src/quant/backtester.ts';
+import { isCryptoSymbol, isCryptoUniverse } from '../src/quant/cryptoUtils.ts';
 import { validateOHLCVBars } from '../src/quant/indicators.ts';
 import { generateHistoricalBars } from '../src/quant/marketDataGenerator.ts';
 import { EXAMPLE_STRATEGY_YAMLS, parseAndValidateStrategy } from '../src/quant/strategySchema.ts';
@@ -170,7 +171,7 @@ export function initializeSchema(): void {
       exit_date TEXT NOT NULL,
       entry_price REAL NOT NULL,
       exit_price REAL NOT NULL,
-      shares INTEGER NOT NULL,
+      shares REAL NOT NULL,
       stop_price REAL NOT NULL,
       gross_pnl REAL NOT NULL,
       commission REAL NOT NULL,
@@ -245,8 +246,8 @@ export function initializeSchema(): void {
     CREATE TABLE IF NOT EXISTS ai_threads (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       title TEXT NOT NULL,
-      provider TEXT NOT NULL DEFAULT 'gemini',
-      model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
+      provider TEXT NOT NULL DEFAULT 'omniroute',
+      model TEXT NOT NULL DEFAULT 'auto',
       strategy_id INTEGER,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -290,8 +291,8 @@ export function initializeSchema(): void {
       actual_entry REAL NOT NULL,
       planned_exit REAL,
       actual_exit REAL,
-      planned_qty INTEGER NOT NULL,
-      actual_qty INTEGER NOT NULL,
+      planned_qty REAL NOT NULL,
+      actual_qty REAL NOT NULL,
       stop_price REAL NOT NULL,
       target_price REAL,
       strategy_name TEXT NOT NULL DEFAULT '',
@@ -322,7 +323,7 @@ export function initializeSchema(): void {
       entry_date TEXT NOT NULL,
       entry_price REAL NOT NULL,
       current_price REAL NOT NULL,
-      shares INTEGER NOT NULL,
+      shares REAL NOT NULL,
       stop_price REAL NOT NULL,
       target_price REAL,
       leverage_factor REAL NOT NULL DEFAULT 1,
@@ -362,6 +363,61 @@ export function initializeSchema(): void {
       notes TEXT NOT NULL DEFAULT '',
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS smart_money_wallets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      label TEXT NOT NULL,
+      chain TEXT NOT NULL,
+      address TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'Whale',
+      notes TEXT NOT NULL DEFAULT '',
+      last_native_balance REAL,
+      prev_native_balance REAL,
+      last_usd_value REAL,
+      prev_usd_value REAL,
+      hyperliquid_equity_usd REAL,
+      open_perp_count INTEGER NOT NULL DEFAULT 0,
+      net_flow_label TEXT NOT NULL DEFAULT 'Unchecked',
+      provider TEXT NOT NULL DEFAULT '',
+      last_checked_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(chain, address)
+    );
+    CREATE INDEX IF NOT EXISTS idx_smart_wallets_chain ON smart_money_wallets(chain);
+
+    CREATE TABLE IF NOT EXISTS smart_money_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL,
+      date TEXT NOT NULL,
+      funding_apr_pct REAL,
+      top_trader_ls REAL,
+      crowd_ls REAL,
+      taker_buy_pct REAL,
+      stablecoin_supply_usd REAL,
+      stablecoin_7d_flow_usd REAL,
+      source TEXT NOT NULL DEFAULT 'live_sync',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(symbol, date)
+    );
+    CREATE INDEX IF NOT EXISTS idx_smart_history_sym_date ON smart_money_history(symbol, date);
+
+    CREATE TABLE IF NOT EXISTS smart_money_signals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      signal_key TEXT NOT NULL UNIQUE,
+      chain TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      wallet_id INTEGER,
+      wallet_label TEXT NOT NULL,
+      action TEXT NOT NULL,
+      direction TEXT NOT NULL DEFAULT 'long',
+      notional_usd REAL NOT NULL DEFAULT 0,
+      reference_price REAL NOT NULL DEFAULT 0,
+      confidence_score INTEGER NOT NULL DEFAULT 50,
+      rationale TEXT NOT NULL DEFAULT '',
+      tx_hash TEXT NOT NULL DEFAULT '',
+      detected_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_smart_signals_detected ON smart_money_signals(detected_at DESC);
   `);
 
   // Safe idempotent column migrations for existing local SQLite databases
@@ -525,7 +581,10 @@ function seedInitialData(): void {
     ).run('TSLA', '2022-08-25', 'split', 3, '3-for-1 forward stock split');
   }
 
-  const FAMOUS_SYMBOL_METADATA: Record<string, { name: string; assetClass: string; leverage: number }> = {
+  const FAMOUS_SYMBOL_METADATA: Record<
+    string,
+    { name: string; assetClass: string; leverage: number; exchange?: string }
+  > = {
     NVDA: { name: 'NVIDIA Corporation', assetClass: 'Equity', leverage: 1 },
     AAPL: { name: 'Apple Inc.', assetClass: 'Equity', leverage: 1 },
     MSFT: { name: 'Microsoft Corporation', assetClass: 'Equity', leverage: 1 },
@@ -534,20 +593,57 @@ function seedInitialData(): void {
     QQQ: { name: 'Invesco QQQ Trust', assetClass: 'ETF', leverage: 1 },
     TSLA: { name: 'Tesla Inc.', assetClass: 'Equity', leverage: 1 },
     SOXL: { name: 'Direxion Daily Semiconductor Bull 3X', assetClass: 'Leveraged ETF', leverage: 3 },
+    'BTC-USD': { name: 'Bitcoin (Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'ETH-USD': { name: 'Ethereum (Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'SOL-USD': { name: 'Solana (Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'XRP-USD': { name: 'XRP (Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'DOGE-USD': { name: 'Dogecoin (Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'AVAX-USD': { name: 'Avalanche (Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'LINK-USD': { name: 'Chainlink (Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'SUI-USD': { name: 'Sui (Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'PEPE-USD': { name: 'Pepe (Memecoin Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'SHIB-USD': { name: 'Shiba Inu (Memecoin Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'WIF-USD': { name: 'dogwifhat (Memecoin Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'BONK-USD': { name: 'Bonk (Memecoin Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'FLOKI-USD': { name: 'Floki (Memecoin Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'POPCAT-USD': { name: 'Popcat (Memecoin Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'PENGU-USD': { name: 'Pudgy Penguins (Memecoin Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'TRUMP-USD': { name: 'Official Trump (Memecoin Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'FARTCOIN-USD': { name: 'Fartcoin (Memecoin Spot USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'BRETT-USD': { name: 'Brett (Base Memecoin USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
+    'SPX-USD': { name: 'SPX6900 (Memecoin USD)', assetClass: 'Crypto', leverage: 1, exchange: 'CRYPTO' },
   };
 
-  const ensureSymbolReady = (sym: string) => {
+  const hasEnoughBars = (sym: string, tf: Timeframe = '1d'): boolean => {
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) as c FROM (SELECT 1 FROM price_bars WHERE symbol = ? AND timeframe = ? AND adjustment = 'forward' LIMIT 30)`
+      )
+      .get(sym.toUpperCase(), tf) as { c: number };
+    return row.c >= 30;
+  };
+
+  const ensureSymbolReady = (sym: string, tf: Timeframe = '1d') => {
     const existingSym = db.prepare(`SELECT id FROM symbols WHERE symbol = ?`).get(sym);
     if (!existingSym) {
-      const meta = FAMOUS_SYMBOL_METADATA[sym] ?? { name: `${sym} Equity`, assetClass: 'Equity', leverage: 1 };
+      const cryptoFlag = isCryptoSymbol(sym);
+      const meta = FAMOUS_SYMBOL_METADATA[sym] ?? {
+        name: cryptoFlag ? `${sym} (Spot Crypto)` : `${sym} Equity`,
+        assetClass: cryptoFlag ? 'Crypto' : 'Equity',
+        leverage: 1,
+        exchange: cryptoFlag ? 'CRYPTO' : 'US',
+      };
       db.prepare(
-        `INSERT INTO symbols (symbol, name, asset_class, leverage_factor) VALUES (?, ?, ?, ?)`
-      ).run(sym, meta.name, meta.assetClass, meta.leverage);
+        `INSERT INTO symbols (symbol, name, asset_class, exchange, leverage_factor) VALUES (?, ?, ?, ?, ?)`
+      ).run(sym, meta.name, meta.assetClass, meta.exchange ?? (cryptoFlag ? 'CRYPTO' : 'US'), meta.leverage);
     }
-    const existingBars = loadPriceBars(sym, '1d', 'forward');
-    if (existingBars.length < 30) {
+    if (!hasEnoughBars(sym, '1d')) {
       const bars = generateHistoricalBars(sym, '1d', '2019-01-02', '2026-12-01', 'forward');
-      storePriceBars(sym, '1d', 'forward', bars, 'Moomoo Cache (Seed)');
+      storePriceBars(sym, '1d', 'forward', bars, isCryptoSymbol(sym) ? 'Crypto 24/7 Cache (Seed)' : 'Moomoo Cache (Seed)');
+    }
+    if (tf !== '1d' && !hasEnoughBars(sym, tf)) {
+      const bars = generateHistoricalBars(sym, tf, '2019-01-02', '2026-12-01', 'forward');
+      storePriceBars(sym, tf, 'forward', bars, isCryptoSymbol(sym) ? 'Crypto 24/7 Cache (Seed)' : 'Moomoo Cache (Seed)');
     }
   };
 
@@ -557,24 +653,31 @@ function seedInitialData(): void {
     specYaml: string,
     spec: NonNullable<ReturnType<typeof parseAndValidateStrategy>['spec']>
   ) => {
+    const cryptoUniverse = isCryptoUniverse(spec.universe);
+    const tf = spec.timeframe || '1d';
     const barsMap: Record<string, OHLCVBar[]> = {};
     for (const sym of spec.universe) {
-      ensureSymbolReady(sym);
-      barsMap[sym] = loadPriceBars(sym, '1d', 'forward');
+      ensureSymbolReady(sym, tf);
+      barsMap[sym] = loadPriceBars(sym, tf, 'forward');
     }
-    const spyBars = loadPriceBars('SPY', '1d', 'forward');
+    const benchSym = cryptoUniverse ? 'BTC-USD' : 'SPY';
+    ensureSymbolReady(benchSym, '1d');
+    const benchBars = loadPriceBars(benchSym, '1d', 'forward');
+    const startDate = tf === '1d' ? '2021-01-04' : spec.data_start;
+    const endDate = '2026-11-30';
     const bt = runBacktest(
       {
         strategySpec: spec,
         symbols: spec.universe,
-        startDate: '2021-01-04',
-        endDate: '2026-11-30',
+        startDate,
+        endDate,
         initialCapital: 25000,
         commissionPerShare: spec.costs.commission_per_share,
+        commissionBps: spec.costs.commission_bps,
         slippageBps: spec.costs.slippage_bps,
         sameBarResolution: 'stop_first',
         seed: 42,
-        benchmarkBars: spyBars,
+        benchmarkBars: benchBars,
       },
       barsMap
     );
@@ -590,8 +693,8 @@ function seedInitialData(): void {
         strategyId,
         versionId,
         JSON.stringify(spec.universe),
-        '2021-01-04',
-        '2026-11-30',
+        startDate,
+        endDate,
         25000,
         spec.costs.commission_per_share,
         spec.costs.slippage_bps,
@@ -653,7 +756,19 @@ function seedInitialData(): void {
     'institutional_21ema_pullback_v1',
     'bb_panic_snapback_v1',
     'bear_regime_short_breakdown_v1',
+    'crypto_btc_donchian_trend_v1',
+    'crypto_4h_ema21_momentum_v1',
+    'crypto_alt_rs_leader_v1',
+    'crypto_oversold_flush_reversion_v1',
   ]);
+
+  const SYNC_FLAGSHIP_BACKTESTS = new Set(['soxl_stoch_macd_v1', 'crypto_btc_donchian_trend_v1']);
+  const deferredBacktests: Array<{
+    strategyId: number;
+    versionId: number;
+    specYaml: string;
+    spec: NonNullable<ReturnType<typeof parseAndValidateStrategy>['spec']>;
+  }> = [];
 
   const stratCount = (db.prepare(`SELECT COUNT(*) as c FROM strategies`).get() as { c: number }).c;
   if (stratCount === 0) {
@@ -684,8 +799,11 @@ function seedInitialData(): void {
         )
         .run(strategyId, ex.yaml, JSON.stringify(parsed.spec), 'Initial seed specification');
 
-      if (ex.id === 'soxl_stoch_macd_v1' || FAMOUS_STRATEGY_IDS.has(ex.id)) {
-        seedBaselineBacktest(strategyId, Number(verRes.lastInsertRowid), ex.yaml, parsed.spec);
+      const versionId = Number(verRes.lastInsertRowid);
+      if (SYNC_FLAGSHIP_BACKTESTS.has(ex.id)) {
+        seedBaselineBacktest(strategyId, versionId, ex.yaml, parsed.spec);
+      } else if (FAMOUS_STRATEGY_IDS.has(ex.id)) {
+        deferredBacktests.push({ strategyId, versionId, specYaml: ex.yaml, spec: parsed.spec });
       }
     }
   }
@@ -726,7 +844,39 @@ function seedInitialData(): void {
       )
       .run(strategyId, ex.yaml, JSON.stringify(parsed.spec), `Added famous swing strategy: ${ex.name}`);
 
-    seedBaselineBacktest(strategyId, Number(verRes.lastInsertRowid), ex.yaml, parsed.spec);
+    const versionId = Number(verRes.lastInsertRowid);
+    if (SYNC_FLAGSHIP_BACKTESTS.has(ex.id)) {
+      seedBaselineBacktest(strategyId, versionId, ex.yaml, parsed.spec);
+    } else {
+      deferredBacktests.push({ strategyId, versionId, specYaml: ex.yaml, spec: parsed.spec });
+    }
+  }
+
+  // Run remaining baseline backtests incrementally across event-loop ticks so startup never stalls HTTP/Vite
+  if (deferredBacktests.length > 0) {
+    let idx = 0;
+    const runNextDeferred = () => {
+      if (idx >= deferredBacktests.length) return;
+      const item = deferredBacktests[idx++];
+      try {
+        if (db.open) {
+          const existingRun = db
+            .prepare(`SELECT 1 FROM backtest_runs WHERE strategy_id = ? LIMIT 1`)
+            .get(item.strategyId);
+          if (!existingRun) {
+            seedBaselineBacktest(item.strategyId, item.versionId, item.specYaml, item.spec);
+          }
+        }
+      } catch (err) {
+        console.error('Deferred baseline backtest seed warning:', err);
+      }
+      if (idx < deferredBacktests.length && db.open) {
+        const timer = setTimeout(runNextDeferred, 120);
+        timer.unref();
+      }
+    };
+    const startTimer = setTimeout(runNextDeferred, 1500);
+    startTimer.unref();
   }
 
   const paperCount = (db.prepare(`SELECT COUNT(*) as c FROM paper_orders`).get() as { c: number }).c;
@@ -928,5 +1078,98 @@ function seedInitialData(): void {
     for (const e of defaultEarnings) {
       insEarn.run(e.symbol, e.earnings_date, e.timing, e.notes);
     }
+  }
+
+  // Idempotently seed publicly verified smart-money / institutional / whale crypto wallets
+  const walletCount = (db.prepare(`SELECT COUNT(*) as c FROM smart_money_wallets`).get() as { c: number }).c;
+  if (walletCount === 0) {
+    const defaultWallets = [
+      {
+        label: 'Bitfinex Cold Reserve',
+        chain: 'BTC',
+        address: 'bc1qgdjqv0av3q56jvd82tkdjpy7gdp9ut8tlqmgrpmv24sq90ecnvqqjwvw97',
+        category: 'Exchange Reserve',
+        notes: 'Major BTC cold storage reserve — net outflows signal spot withdrawal/accumulation.',
+      },
+      {
+        label: 'Binance Cold BTC Vault',
+        chain: 'BTC',
+        address: '34xp4vRoCGJym3xR7yCVPFHoCNxv4Twseo',
+        category: 'Exchange Reserve',
+        notes: 'Largest public BTC exchange wallet — watched globally for exchange reserve shifts.',
+      },
+      {
+        label: 'U.S. Gov Seized BTC Reserve',
+        chain: 'BTC',
+        address: 'bc1qazcm763858nkj2dj986etajv6wquslv8uxwczt',
+        category: 'Fund / Treasury',
+        notes: 'High-impact BTC treasury address watched closely by macro traders for supply shocks.',
+      },
+      {
+        label: 'Vitalik Buterin (vitalik.eth)',
+        chain: 'ETH',
+        address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045',
+        category: 'Whale',
+        notes: 'Ethereum co-founder public wallet — tracks ETH & ERC-20 ecosystem transfers.',
+      },
+      {
+        label: 'Binance 14 Hot Wallet',
+        chain: 'ETH',
+        address: '0x28C6c06298d514Db089934071355E5743bf21d60',
+        category: 'Exchange Reserve',
+        notes: 'Live ERC-20 stablecoin & altcoin inflow/outflow barometer on Ethereum mainnet.',
+      },
+      {
+        label: 'Hyperliquid HLP Liquidity Vault',
+        chain: 'HYPERLIQUID',
+        address: '0xdfc24b077bc1425ad1dea75bcb6f8158e10df303',
+        category: 'Market Maker',
+        notes: 'Hyperliquid Protocol market-making vault — tracks on-chain perp liquidity & equity.',
+      },
+      {
+        label: 'Binance SOL Hot Wallet',
+        chain: 'SOL',
+        address: '5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9',
+        category: 'Exchange Reserve',
+        notes: 'High-velocity Solana exchange hot wallet reflecting SOL liquidity demand.',
+      },
+    ];
+    const insWallet = db.prepare(
+      `INSERT OR IGNORE INTO smart_money_wallets (label, chain, address, category, notes) VALUES (?, ?, ?, ?, ?)`
+    );
+    for (const w of defaultWallets) {
+      insWallet.run(w.label, w.chain, w.address, w.category, w.notes);
+    }
+  }
+
+  // Idempotently add Base, Arbitrum, and BSC multi-chain smart-money wallets for existing workspaces
+  const l2Wallets = [
+    {
+      label: 'Coinbase Base Hot Reserve',
+      chain: 'BASE',
+      address: '0x3304E22DDaa22bCdC5fCa2269b418046aE7b566A',
+      category: 'Exchange Reserve',
+      notes: 'Primary Coinbase liquidity hub on Base L2 — monitors Base ecosystem inflows.',
+    },
+    {
+      label: 'Binance Arbitrum Hot Wallet',
+      chain: 'ARB',
+      address: '0xB38e8c17e38363aF6EbdCb3dAE12e0243582891D',
+      category: 'Exchange Reserve',
+      notes: 'Major Arbitrum L2 exchange liquidity wallet tracking ETH & DeFi rotation.',
+    },
+    {
+      label: 'Binance BSC Hot Reserve',
+      chain: 'BSC',
+      address: '0x8894E0a0c962CB723c1976a4421c95949bE2D4E3',
+      category: 'Exchange Reserve',
+      notes: 'BNB Smart Chain whale liquidity barometer monitoring BNB & stablecoin flows.',
+    },
+  ];
+  const insL2 = db.prepare(
+    `INSERT OR IGNORE INTO smart_money_wallets (label, chain, address, category, notes) VALUES (?, ?, ?, ?, ?)`
+  );
+  for (const w of l2Wallets) {
+    insL2.run(w.label, w.chain, w.address, w.category, w.notes);
   }
 }

@@ -105,9 +105,47 @@ export const PAGE_HELP: Record<PageId, PageHelpContent> = {
       },
     ],
     nextPage: {
-      id: 'journal',
-      label: 'Trade Journal',
-      reason: 'Log closed paper trades and review your execution discipline over time.',
+      id: 'smart-money',
+      label: 'Smart Money',
+      reason: 'Check where crypto whales, Hyperliquid perps, and stablecoin liquidity are rotating live.',
+    },
+  },
+
+  'smart-money': {
+    id: 'smart-money',
+    title: 'Crypto Smart Money & Copy-Trade Lab',
+    tagline: 'Detect live whale & memecoin moves across 7 chains, stage paper follows, and backtest realistically.',
+    purpose:
+      'Monitors live smart-money signals across 7 chains (Bitcoin, Ethereum, Base, Arbitrum, BNB Chain, Solana, and Hyperliquid perps) for both major cryptos and memecoins, combining DexScreener on-chain DEX buy pressure, Hyperliquid memecoin perps, OKX Top Trader divergence, Coinbase/Kraken whale sweeps, and DeFiLlama stablecoin flows.',
+    whenToUse: 'Use to spot live cross-chain whale & memecoin activity, verify whether smart-money rules actually improve historical risk-adjusted returns, and stage disciplined paper follow orders.',
+    steps: [
+      'Start on Live Signals and click "Scan 7 Chains Live" to detect actionable whale positions, perp squeezes, memecoin DEX breakouts, and on-chain wallet accumulation.',
+      'Open Memecoins to scan live Solana, Base, Ethereum, BSC, and Arbitrum DEX pools (with liquidity rug-risk guardrails) plus Hyperliquid memecoin perps (PEPE, WIF, BONK, SHIB, FLOKI, FARTCOIN, PENGU, TRUMP, DOGE).',
+      'Click "Paper Follow" on any high-conviction buy signal to log a risk-capped simulated order into your Paper Blotter (live trading remains locked off).',
+      'Use Copy Backtest to run either a Zero-Lookahead A/B Smart-Money Signal Backtest (majors & memecoins) or a Delayed Wallet Copy-Trade Replay with realistic slippage, fees, and stops.',
+    ],
+    controls: [
+      {
+        name: 'Live Multi-Chain Signal Scanner',
+        description: 'Scans Hyperliquid open perp positions, OKX Top Trader divergence, DexScreener memecoin breakouts, and watched wallets across 7 chains.',
+      },
+      {
+        name: 'Memecoins Perps & DEX Scanner',
+        description: 'Tracks live DEX buy/sell transaction pressure, liquidity depth guardrails, and memecoin perpetual funding/OI across Solana, Base, ETH, BSC, and Arbitrum.',
+      },
+      {
+        name: 'Stage Paper Follow',
+        description: 'Creates a risk-sized paper order with automatic 7% stop-loss and 18% target directly in the Paper Blotter so you can track forward performance safely.',
+      },
+      {
+        name: 'Historical Smart-Money A/B Backtest',
+        description: 'Syncs historical funding APR, Top Trader L/S, Taker Buy %, and multi-year DeFiLlama stablecoin supply to prove whether smart-money filters beat a Price-Only baseline.',
+      },
+    ],
+    nextPage: {
+      id: 'market-data',
+      label: 'Market Data',
+      reason: 'Inspect candlestick structure and technical indicators on the coins showing top smart-money conviction.',
     },
   },
 

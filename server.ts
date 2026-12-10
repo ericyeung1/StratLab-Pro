@@ -33,25 +33,12 @@ import {
 } from './server/moomooService.ts';
 import { fetchCryptoSpotBars } from './server/cryptoService.ts';
 import {
-  buildExplorerUrl,
-  detectLiveSmartMoneySignals,
-  fetchHistoricalSmartMoneySeries,
-  fetchMemecoinRadar,
-  fetchOnChainFlows,
-  fetchSmartMoneyRadar,
-  fetchWalletHistoricalEvents,
-  fetchWalletLiveActivity,
-  fetchWhaleTape,
-  isValidWalletAddress,
-  type WalletChain,
-} from './server/smartMoneyService.ts';
+  createSmartMoneyRouter,
+  createSqliteSmartMoneyStorage,
+  resolveLiveCryptoPricesBatch,
+} from './src/modules/smart-money/index.ts';
 import { fetchYahooHistoricalBars } from './server/yahooService.ts';
 import { runBacktest } from './src/quant/backtester.ts';
-import {
-  runSmartMoneySignalBacktest,
-  runWalletCopyReplayBacktest,
-  type SmartMoneyHistoryPoint,
-} from './src/quant/smartMoneyBacktester.ts';
 import { floorQty, isCryptoSymbol, isCryptoUniverse, roundPrice } from './src/quant/cryptoUtils.ts';
 import { computeAllIndicators, computeLatestRsRating, computeSMA, validateOHLCVBars } from './src/quant/indicators.ts';
 import { generateHistoricalBars } from './src/quant/marketDataGenerator.ts';
@@ -389,25 +376,16 @@ app.get('/api/dashboard', requireAuth, async (_req, res) => {
     .all()
     .map((s: any) => ({ ...s, universe: JSON.parse(s.universe_json) }));
 
-  const paperOrders = db
+  const rawPaperOrders = db
     .prepare(`SELECT * FROM paper_orders WHERE status = 'OPEN' ORDER BY entry_date DESC`)
     .all() as any[];
+  const paperOrders = await syncAndEnrichOpenPaperOrders(rawPaperOrders);
 
   const settings = db.prepare(`SELECT * FROM settings WHERE id = 1`).get() as any;
   const equity = Number(settings?.default_initial_capital || 25000);
-  const openRiskDollar = paperOrders.reduce(
-    (s, p) => s + Math.max(0, Math.abs(p.current_price - p.stop_price)) * p.shares,
-    0
-  );
-  const openNotional = paperOrders.reduce((s, p) => s + p.current_price * p.shares, 0);
-  const unrealizedPnl = paperOrders.reduce(
-    (s, p) =>
-      s +
-      (p.direction === 'long'
-        ? (p.current_price - p.entry_price) * p.shares
-        : (p.entry_price - p.current_price) * p.shares),
-    0
-  );
+  const openRiskDollar = paperOrders.reduce((s, p) => s + Number(p.stop_risk_dollar || 0), 0);
+  const openNotional = paperOrders.reduce((s, p) => s + Number(p.current_price) * Number(p.shares), 0);
+  const unrealizedPnl = paperOrders.reduce((s, p) => s + Number(p.unrealized_pnl || 0), 0);
 
   const spyBars = loadPriceBars('SPY', '1d', 'forward');
   const spyInd = spyBars.length >= 30 ? computeAllIndicators(spyBars) : null;
@@ -1575,8 +1553,9 @@ app.get('/api/risk/position-size', requireAuth, (req, res) => {
   res.json(out);
 });
 
-app.get('/api/risk/portfolio', requireAuth, (_req, res) => {
-  const paperOrders = db.prepare(`SELECT * FROM paper_orders WHERE status = 'OPEN'`).all() as any[];
+app.get('/api/risk/portfolio', requireAuth, async (_req, res) => {
+  const rawPaperOrders = db.prepare(`SELECT * FROM paper_orders WHERE status = 'OPEN'`).all() as any[];
+  const paperOrders = await syncAndEnrichOpenPaperOrders(rawPaperOrders);
   const settings = db.prepare(`SELECT default_initial_capital FROM settings WHERE id = 1`).get() as any;
   res.json({
     accountEquity: Number(settings?.default_initial_capital || 25000),
@@ -1589,6 +1568,7 @@ app.get('/api/risk/portfolio', requireAuth, (_req, res) => {
       stopPrice: p.stop_price,
       leverageFactor: p.leverage_factor,
       strategyName: p.strategy_name,
+      markSource: p.mark_source,
     })),
   });
 });
@@ -2403,31 +2383,215 @@ app.post('/api/portfolio/combine', requireAuth, (req: AuthedRequest, res) => {
   res.json({ result });
 });
 
-app.get('/api/paper-orders', requireAuth, (_req, res) => {
+// ============================================================================
+// PAPER ORDERS — LIVE MARK PRICE AUTO-SYNC (CRYPTO + EQUITIES)
+// ============================================================================
+interface LiveMarkQuote {
+  price: number;
+  source: string;
+  updatedAt: string;
+}
+
+const equityLiveQuoteCache = new Map<string, LiveMarkQuote & { expiresAt: number }>();
+
+async function fetchLiveEquityQuote(symbol: string, forceRefresh = false): Promise<LiveMarkQuote | null> {
+  const sym = symbol.trim().toUpperCase();
+  if (!/^[A-Z0-9.\-^]{1,16}$/.test(sym)) return null;
+
+  const now = Date.now();
+  const cached = equityLiveQuoteCache.get(sym);
+  if (!forceRefresh && cached && cached.expiresAt > now) {
+    return { price: cached.price, source: cached.source, updatedAt: cached.updatedAt };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
+  try {
+    const res = await fetch(
+      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?range=5d&interval=1d`,
+      {
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Mozilla/5.0 (compatible; ApexSwingLab/1.0)',
+        },
+      }
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      chart?: {
+        result?: Array<{
+          meta?: { regularMarketPrice?: number; chartPreviousClose?: number };
+          indicators?: { quote?: Array<{ close?: Array<number | null> }> };
+        }>;
+      };
+    };
+    const item = data?.chart?.result?.[0];
+    let price = Number(item?.meta?.regularMarketPrice ?? 0);
+    if (!Number.isFinite(price) || price <= 0) {
+      const closes = item?.indicators?.quote?.[0]?.close ?? [];
+      for (let i = closes.length - 1; i >= 0; i--) {
+        const c = Number(closes[i]);
+        if (Number.isFinite(c) && c > 0) {
+          price = c;
+          break;
+        }
+      }
+    }
+    if (!Number.isFinite(price) || price <= 0) return null;
+
+    const quote: LiveMarkQuote = {
+      price: roundPrice(price),
+      source: 'Yahoo Live',
+      updatedAt: new Date().toISOString(),
+    };
+    equityLiveQuoteCache.set(sym, { ...quote, expiresAt: now + 30_000 });
+    return quote;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function resolveLivePaperMarkPrices(
+  symbols: string[],
+  forceRefresh = false
+): Promise<Map<string, LiveMarkQuote>> {
+  const unique = Array.from(
+    new Set(
+      symbols
+        .map((s) => String(s || '').trim().toUpperCase())
+        .filter((s) => s.length >= 1)
+    )
+  );
+  const result = new Map<string, LiveMarkQuote>();
+  if (unique.length === 0) return result;
+
+  const cryptoSymbols = unique.filter((s) => isCryptoSymbol(s));
+  const equitySymbols = unique.filter((s) => !isCryptoSymbol(s));
+
+  const [cryptoQuotes, equityQuotes] = await Promise.all([
+    cryptoSymbols.length > 0
+      ? resolveLiveCryptoPricesBatch(cryptoSymbols).catch(() => new Map<string, LiveMarkQuote>())
+      : Promise.resolve(new Map<string, LiveMarkQuote>()),
+    Promise.all(
+      equitySymbols.slice(0, 20).map(async (sym) => {
+        const q = await fetchLiveEquityQuote(sym, forceRefresh);
+        return [sym, q] as const;
+      })
+    ),
+  ]);
+
+  for (const [sym, q] of cryptoQuotes.entries()) {
+    if (Number.isFinite(q.price) && q.price > 0) {
+      result.set(sym, q);
+    }
+  }
+  for (const [sym, q] of equityQuotes) {
+    if (q && Number.isFinite(q.price) && q.price > 0) {
+      result.set(sym, q);
+    }
+  }
+  return result;
+}
+
+async function syncAndEnrichOpenPaperOrders(rows: any[], forceRefresh = false) {
+  const openSymbols = rows
+    .filter((po) => po.status === 'OPEN')
+    .map((po) => String(po.symbol || '').trim().toUpperCase());
+
+  const liveMarks = await resolveLivePaperMarkPrices(openSymbols, forceRefresh);
+  const updateMarkStmt = db.prepare(`UPDATE paper_orders SET current_price = ? WHERE id = ?`);
+  const nonSeedBarStmt = db.prepare(
+    `SELECT pb.close, d.provider
+     FROM price_bars pb
+     JOIN datasets d
+       ON d.symbol = pb.symbol AND d.timeframe = pb.timeframe AND d.adjustment = pb.adjustment
+     WHERE pb.symbol = ?
+       AND pb.timeframe = '1d'
+       AND pb.adjustment = 'forward'
+       AND COALESCE(d.provider, '') NOT LIKE '%Seed%'
+       AND COALESCE(d.provider, '') NOT LIKE '%Simulated%'
+     ORDER BY pb.timestamp DESC
+     LIMIT 1`
+  );
+
+  const syncedAt = new Date().toISOString();
+
+  return rows.map((po) => {
+    const sym = String(po.symbol || '').trim().toUpperCase();
+    let latestClose = Number(po.current_price);
+    let markSource = po.status === 'OPEN' ? 'Entry / Stored' : 'Closed';
+    let markUpdatedAt = syncedAt;
+
+    if (po.status === 'OPEN') {
+      const live = liveMarks.get(sym);
+      if (live && Number.isFinite(live.price) && live.price > 0) {
+        latestClose = live.price;
+        markSource = live.source;
+        markUpdatedAt = live.updatedAt;
+        if (Math.abs(Number(po.current_price) - latestClose) > 1e-12) {
+          try {
+            updateMarkStmt.run(latestClose, po.id);
+          } catch {
+            // Non-fatal persistence skip if row was deleted concurrently
+          }
+        }
+      } else {
+        // Offline fallback: ONLY trust verified non-seed price bars (never overwrite with synthetic seed prices)
+        const cached = nonSeedBarStmt.get(sym) as { close: number; provider?: string } | undefined;
+        if (cached && Number.isFinite(cached.close) && cached.close > 0) {
+          latestClose = cached.close;
+          markSource = cached.provider ? `${cached.provider} (Cached)` : 'Cached Close';
+        }
+      }
+    }
+
+    const roundedMark = roundPrice(latestClose);
+    const unrealizedPnl =
+      (po.direction === 'long' ? roundedMark - Number(po.entry_price) : Number(po.entry_price) - roundedMark) *
+      Number(po.shares);
+    const stopRiskDollar = Math.max(0, Math.abs(roundedMark - Number(po.stop_price))) * Number(po.shares);
+
+    return {
+      ...po,
+      current_price: roundedMark,
+      unrealized_pnl: Number(unrealizedPnl.toFixed(2)),
+      stop_risk_dollar: Number(stopRiskDollar.toFixed(2)),
+      mark_source: markSource,
+      mark_updated_at: markUpdatedAt,
+    };
+  });
+}
+
+app.get('/api/paper-orders', requireAuth, async (_req, res) => {
   const rows = db
     .prepare(`SELECT * FROM paper_orders ORDER BY CASE WHEN status = 'OPEN' THEN 0 ELSE 1 END, entry_date DESC, id DESC`)
     .all() as any[];
 
-  const enriched = rows.map((po) => {
-    let latestClose = Number(po.current_price);
-    if (po.status === 'OPEN') {
-      const last = db
-        .prepare(`SELECT close FROM price_bars WHERE symbol = ? AND timeframe = '1d' AND adjustment = 'forward' ORDER BY timestamp DESC LIMIT 1`)
-        .get(po.symbol) as { close: number } | undefined;
-      if (last?.close) latestClose = last.close;
-    }
-    const unrealizedPnl =
-      (po.direction === 'long' ? latestClose - po.entry_price : po.entry_price - latestClose) * po.shares;
-    const stopRiskDollar = Math.max(0, Math.abs(latestClose - po.stop_price)) * po.shares;
-    return {
-      ...po,
-      current_price: roundPrice(latestClose),
-      unrealized_pnl: Number(unrealizedPnl.toFixed(2)),
-      stop_risk_dollar: Number(stopRiskDollar.toFixed(2)),
-    };
+  const enriched = await syncAndEnrichOpenPaperOrders(rows, false);
+  res.json({
+    orders: enriched,
+    liveTradingEnabled: false,
+    marksSyncedAt: new Date().toISOString(),
   });
+});
 
-  res.json({ orders: enriched, liveTradingEnabled: false });
+app.post('/api/paper-orders/sync-marks', requireAuth, rateLimit('paper-sync', 30, 60_000), async (_req, res) => {
+  const rows = db
+    .prepare(`SELECT * FROM paper_orders ORDER BY CASE WHEN status = 'OPEN' THEN 0 ELSE 1 END, entry_date DESC, id DESC`)
+    .all() as any[];
+
+  const enriched = await syncAndEnrichOpenPaperOrders(rows, true);
+  const syncedCount = enriched.filter((o) => o.status === 'OPEN' && o.mark_source?.includes('Live')).length;
+
+  res.json({
+    orders: enriched,
+    syncedCount,
+    syncedAt: new Date().toISOString(),
+    liveTradingEnabled: false,
+  });
 });
 
 app.post('/api/paper-orders', requireAuth, (req: AuthedRequest, res) => {
@@ -3399,619 +3563,29 @@ app.get('/api/audit-logs', requireAuth, (_req, res) => {
 });
 
 // ============================================================================
-// CRYPTO SMART MONEY TRACKER (LIVE DERIVATIVES, WHALE TAPE, FLOWS & WALLETS)
+// PORTABLE CRYPTO & MEMECOIN SMART MONEY TRACKER MODULE
+// (Self-contained in /src/modules/smart-money/ — mounted here with SQLite adapter)
 // ============================================================================
-const SmartWalletCreateSchema = z.object({
-  label: z.string().trim().min(2, 'Wallet label must be at least 2 characters').max(80),
-  chain: z.enum(['BTC', 'ETH', 'BASE', 'ARB', 'BSC', 'SOL', 'HYPERLIQUID']),
-  address: z.string().trim().min(26).max(90),
-  category: z
-    .enum(['Whale', 'Exchange Reserve', 'Market Maker', 'Smart Trader', 'Fund / Treasury', 'Custom'])
-    .default('Whale'),
-  notes: z.string().trim().max(400).default(''),
-  syncNow: z.boolean().optional().default(true),
-});
+const smartMoneyStorage = createSqliteSmartMoneyStorage(db);
 
-const SmartWalletUpdateSchema = z.object({
-  label: z.string().trim().min(2).max(80).optional(),
-  category: z
-    .enum(['Whale', 'Exchange Reserve', 'Market Maker', 'Smart Trader', 'Fund / Treasury', 'Custom'])
-    .optional(),
-  notes: z.string().trim().max(400).optional(),
-});
-
-function serializeWalletRow(row: any) {
-  const chain = row.chain as WalletChain;
-  return {
-    id: row.id,
-    label: row.label,
-    chain,
-    address: row.address,
-    category: row.category,
-    notes: row.notes || '',
-    lastNativeBalance: row.last_native_balance ?? null,
-    prevNativeBalance: row.prev_native_balance ?? null,
-    lastUsdValue: row.last_usd_value ?? null,
-    prevUsdValue: row.prev_usd_value ?? null,
-    hyperliquidEquityUsd: row.hyperliquid_equity_usd ?? null,
-    openPerpCount: Number(row.open_perp_count || 0),
-    netFlowLabel: row.net_flow_label || 'Unchecked',
-    provider: row.provider || '',
-    lastCheckedAt: row.last_checked_at || null,
-    explorerUrl: buildExplorerUrl(chain, row.address),
-  };
-}
-
-function persistWalletSnapshot(walletId: number, existing: any, snap: Awaited<ReturnType<typeof fetchWalletLiveActivity>>['snapshot']) {
-  const prevNative =
-    existing?.last_native_balance !== null && existing?.last_native_balance !== undefined
-      ? existing.last_native_balance
-      : snap.nativeBalance;
-  const prevUsd =
-    existing?.last_usd_value !== null && existing?.last_usd_value !== undefined
-      ? existing.last_usd_value
-      : snap.usdValue;
-
-  db.prepare(
-    `UPDATE smart_money_wallets
-     SET prev_native_balance = ?,
-         last_native_balance = ?,
-         prev_usd_value = ?,
-         last_usd_value = ?,
-         hyperliquid_equity_usd = ?,
-         open_perp_count = ?,
-         net_flow_label = ?,
-         provider = ?,
-         last_checked_at = ?
-     WHERE id = ?`
-  ).run(
-    prevNative,
-    snap.nativeBalance,
-    prevUsd,
-    snap.usdValue,
-    snap.hyperliquidEquityUsd,
-    snap.openPerpCount,
-    snap.netFlowLabel,
-    snap.provider,
-    snap.checkedAt,
-    walletId
-  );
-}
-
-app.get('/api/smart-money/radar', requireAuth, rateLimit('smart-money', 60, 60_000), async (req, res) => {
-  try {
-    const rawCoins = typeof req.query.coins === 'string' ? req.query.coins : '';
-    const coins = rawCoins
-      ? rawCoins
-          .split(',')
-          .map((c) => c.trim())
-          .filter(Boolean)
-      : undefined;
-    const radar = await fetchSmartMoneyRadar(coins);
-    res.json(radar);
-  } catch (err) {
-    res.status(502).json({
-      error: err instanceof Error ? err.message : 'Unable to fetch live smart money derivatives radar.',
-    });
-  }
-});
-
-app.get('/api/smart-money/memecoins', requireAuth, rateLimit('smart-money', 60, 60_000), async (req, res) => {
-  try {
-    const rawChain = typeof req.query.chain === 'string' ? req.query.chain.trim().toLowerCase() : 'all';
-    const allowedChains = new Set(['all', 'solana', 'base', 'ethereum', 'bsc', 'arbitrum']);
-    const chain = allowedChains.has(rawChain) ? rawChain : 'all';
-    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
-    if (rawQuery.length > 48 || (rawQuery.length > 0 && !/^[A-Za-z0-9 _.-]+$/.test(rawQuery))) {
-      res.status(400).json({ error: 'Search query must be 1–48 alphanumeric characters.' });
-      return;
-    }
-    const data = await fetchMemecoinRadar(chain, rawQuery);
-    res.json(data);
-  } catch (err) {
-    res.status(502).json({
-      error: err instanceof Error ? err.message : 'Unable to fetch live memecoin smart money radar.',
-    });
-  }
-});
-
-app.get('/api/smart-money/whale-tape', requireAuth, rateLimit('smart-money', 90, 60_000), async (req, res) => {
-  try {
-    const symbol = typeof req.query.symbol === 'string' && req.query.symbol.trim() ? req.query.symbol.trim() : 'BTC-USD';
-    const minUsdRaw = Number(req.query.minUsd);
-    const minUsd = Number.isFinite(minUsdRaw) && minUsdRaw >= 1000 ? minUsdRaw : 10000;
-    const tape = await fetchWhaleTape(symbol, minUsd);
-    res.json(tape);
-  } catch (err) {
-    res.status(502).json({
-      error: err instanceof Error ? err.message : 'Unable to fetch live whale spot tape.',
-    });
-  }
-});
-
-app.get('/api/smart-money/flows', requireAuth, rateLimit('smart-money', 45, 60_000), async (_req, res) => {
-  try {
-    const flows = await fetchOnChainFlows();
-    res.json(flows);
-  } catch (err) {
-    res.status(502).json({
-      error: err instanceof Error ? err.message : 'Unable to fetch live DeFiLlama capital flows.',
-    });
-  }
-});
-
-app.get('/api/smart-money/wallets', requireAuth, (_req, res) => {
-  const rows = db
-    .prepare(`SELECT * FROM smart_money_wallets ORDER BY COALESCE(last_usd_value, 0) DESC, id ASC`)
-    .all() as any[];
-  res.json({ wallets: rows.map(serializeWalletRow) });
-});
-
-app.post('/api/smart-money/wallets', requireAuth, rateLimit('smart-money', 30, 60_000), async (req: AuthedRequest, res) => {
-  const parsed = SmartWalletCreateSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid wallet input.' });
-    return;
-  }
-  const d = parsed.data;
-  if (!isValidWalletAddress(d.chain, d.address)) {
-    res.status(400).json({
-      error: `Invalid ${d.chain} address format. ${
-        d.chain === 'BTC'
-          ? 'Expected a bc1..., 1..., or 3... Bitcoin address.'
-          : d.chain === 'SOL'
-          ? 'Expected a Base58 Solana public key (32–44 chars).'
-          : 'Expected a 0x... 42-character EVM / Hyperliquid address.'
-      }`,
-    });
-    return;
-  }
-
-  try {
-    const ins = db
-      .prepare(
-        `INSERT INTO smart_money_wallets (label, chain, address, category, notes)
-         VALUES (?, ?, ?, ?, ?)`
-      )
-      .run(d.label, d.chain, d.address, d.category, d.notes);
-    const id = Number(ins.lastInsertRowid);
-    let row = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(id) as any;
-
-    if (d.syncNow) {
-      try {
-        const activity = await fetchWalletLiveActivity(id, d.chain, d.address, d.label);
-        persistWalletSnapshot(id, row, activity.snapshot);
-        row = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(id) as any;
-      } catch {
-        // Keep newly added wallet saved even if upstream explorer is transiently busy
-      }
-    }
-
-    writeAuditLog(req.user!.username, 'smart_money.wallet_add', String(id), { chain: d.chain, label: d.label });
-    res.status(201).json({ wallet: serializeWalletRow(row) });
-  } catch (err: any) {
-    if (String(err?.message || '').includes('UNIQUE')) {
-      res.status(409).json({ error: 'This wallet address is already in your watchlist for that chain.' });
-      return;
-    }
-    res.status(500).json({ error: 'Unable to save wallet.' });
-  }
-});
-
-app.patch('/api/smart-money/wallets/:id', requireAuth, (req: AuthedRequest, res) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id) || id <= 0) {
-    res.status(400).json({ error: 'Invalid wallet ID.' });
-    return;
-  }
-  const existing = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(id) as any;
-  if (!existing) {
-    res.status(404).json({ error: 'Wallet not found.' });
-    return;
-  }
-  const parsed = SmartWalletUpdateSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid update input.' });
-    return;
-  }
-  const d = parsed.data;
-  db.prepare(
-    `UPDATE smart_money_wallets
-     SET label = ?, category = ?, notes = ?
-     WHERE id = ?`
-  ).run(d.label ?? existing.label, d.category ?? existing.category, d.notes ?? existing.notes, id);
-
-  const updated = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(id) as any;
-  res.json({ wallet: serializeWalletRow(updated) });
-});
-
-app.delete('/api/smart-money/wallets/:id', requireAuth, (req: AuthedRequest, res) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id) || id <= 0) {
-    res.status(400).json({ error: 'Invalid wallet ID.' });
-    return;
-  }
-  const info = db.prepare(`DELETE FROM smart_money_wallets WHERE id = ?`).run(id);
-  if (info.changes === 0) {
-    res.status(404).json({ error: 'Wallet not found.' });
-    return;
-  }
-  writeAuditLog(req.user!.username, 'smart_money.wallet_delete', String(id));
-  res.json({ ok: true });
-});
-
-app.get('/api/smart-money/wallets/:id/activity', requireAuth, rateLimit('smart-money', 60, 60_000), async (req, res) => {
-  const id = Number(req.params.id);
-  if (!Number.isInteger(id) || id <= 0) {
-    res.status(400).json({ error: 'Invalid wallet ID.' });
-    return;
-  }
-  const row = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(id) as any;
-  if (!row) {
-    res.status(404).json({ error: 'Wallet not found.' });
-    return;
-  }
-  try {
-    const activity = await fetchWalletLiveActivity(row.id, row.chain as WalletChain, row.address, row.label);
-    persistWalletSnapshot(row.id, row, activity.snapshot);
-    const refreshed = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(row.id) as any;
-    res.json({ ...activity, wallet: serializeWalletRow(refreshed) });
-  } catch (err) {
-    res.status(502).json({
-      error: err instanceof Error ? err.message : 'Unable to inspect live wallet activity.',
-    });
-  }
-});
-
-app.post('/api/smart-money/wallets/refresh-all', requireAuth, rateLimit('smart-money', 20, 60_000), async (_req, res) => {
-  const rows = db.prepare(`SELECT * FROM smart_money_wallets ORDER BY id ASC`).all() as any[];
-  const warnings: string[] = [];
-
-  // Process in bounded batches of 3 to avoid triggering public RPC rate limits
-  for (let i = 0; i < rows.length; i += 3) {
-    const batch = rows.slice(i, i + 3);
-    await Promise.all(
-      batch.map(async (row) => {
-        try {
-          const act = await fetchWalletLiveActivity(row.id, row.chain as WalletChain, row.address, row.label);
-          persistWalletSnapshot(row.id, row, act.snapshot);
-          if (act.snapshot.warning) {
-            warnings.push(`${row.label}: ${act.snapshot.warning}`);
-          }
-        } catch (err) {
-          warnings.push(`${row.label}: ${err instanceof Error ? err.message : 'refresh error'}`);
-        }
-      })
-    );
-  }
-
-  const updated = db
-    .prepare(`SELECT * FROM smart_money_wallets ORDER BY COALESCE(last_usd_value, 0) DESC, id ASC`)
-    .all() as any[];
-  res.json({ wallets: updated.map(serializeWalletRow), warnings, refreshedAt: new Date().toISOString() });
-});
-
-// Live Multi-Chain Copy-Trade Signal Detection
-app.get('/api/smart-money/signals', requireAuth, (_req, res) => {
-  const rows = db
-    .prepare(`SELECT * FROM smart_money_signals ORDER BY detected_at DESC, confidence_score DESC LIMIT 40`)
-    .all() as any[];
-  res.json({
-    signals: rows.map((r) => ({
-      id: r.id,
-      signalKey: r.signal_key,
-      chain: r.chain,
-      symbol: r.symbol,
-      walletId: r.wallet_id,
-      walletLabel: r.wallet_label,
-      action: r.action,
-      direction: r.direction,
-      notionalUsd: Number(r.notional_usd || 0),
-      referencePrice: Number(r.reference_price || 0),
-      confidenceScore: Number(r.confidence_score || 50),
-      rationale: r.rationale || '',
-      txHash: r.tx_hash || '',
-      detectedAt: r.detected_at,
-    })),
-  });
-});
-
-app.post('/api/smart-money/signals/detect', requireAuth, rateLimit('smart-money', 25, 60_000), async (_req, res) => {
-  try {
-    const wallets = db
-      .prepare(`SELECT id, label, chain, address, category FROM smart_money_wallets ORDER BY id ASC`)
-      .all() as Array<{ id: number; label: string; chain: WalletChain; address: string; category: string }>;
-
-    const result = await detectLiveSmartMoneySignals(wallets);
-
-    const upsert = db.prepare(`
-      INSERT INTO smart_money_signals (
-        signal_key, chain, symbol, wallet_id, wallet_label, action, direction,
-        notional_usd, reference_price, confidence_score, rationale, tx_hash, detected_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(signal_key) DO UPDATE SET
-        notional_usd = excluded.notional_usd,
-        reference_price = excluded.reference_price,
-        confidence_score = excluded.confidence_score,
-        rationale = excluded.rationale,
-        detected_at = excluded.detected_at
-    `);
-    const tx = db.transaction(() => {
-      for (const s of result.signals) {
-        upsert.run(
-          s.signalKey,
-          s.chain,
-          s.symbol,
-          s.walletId,
-          s.walletLabel,
-          s.action,
-          s.direction,
-          s.notionalUsd,
-          s.referencePrice,
-          s.confidenceScore,
-          s.rationale,
-          s.txHash,
-          s.detectedAt
-        );
-      }
-    });
-    tx();
-
-    const persisted = db
-      .prepare(`SELECT * FROM smart_money_signals ORDER BY detected_at DESC, confidence_score DESC LIMIT 40`)
-      .all() as any[];
-
-    res.json({
-      scannedAt: result.scannedAt,
-      checkedChains: result.checkedChains,
-      newlyDetected: result.signals.length,
-      signals: persisted.map((r) => ({
-        id: r.id,
-        signalKey: r.signal_key,
-        chain: r.chain,
-        symbol: r.symbol,
-        walletId: r.wallet_id,
-        walletLabel: r.wallet_label,
-        action: r.action,
-        direction: r.direction,
-        notionalUsd: Number(r.notional_usd || 0),
-        referencePrice: Number(r.reference_price || 0),
-        confidenceScore: Number(r.confidence_score || 50),
-        rationale: r.rationale || '',
-        txHash: r.tx_hash || '',
-        detectedAt: r.detected_at,
-      })),
-    });
-  } catch (err) {
-    res.status(502).json({
-      error: err instanceof Error ? err.message : 'Unable to scan multi-chain smart money signals.',
-    });
-  }
-});
-
-function loadSmartMoneyHistoryFromDb(symbol: string): SmartMoneyHistoryPoint[] {
-  const rows = db
-    .prepare(
-      `SELECT date, funding_apr_pct, top_trader_ls, crowd_ls, taker_buy_pct, stablecoin_supply_usd, stablecoin_7d_flow_usd
-       FROM smart_money_history WHERE symbol = ? ORDER BY date ASC`
-    )
-    .all(symbol.toUpperCase()) as any[];
-  return rows.map((r) => ({
-    date: r.date,
-    fundingAprPct: r.funding_apr_pct ?? null,
-    topTraderLs: r.top_trader_ls ?? null,
-    crowdLs: r.crowd_ls ?? null,
-    takerBuyPct: r.taker_buy_pct ?? null,
-    stablecoinSupplyUsd: r.stablecoin_supply_usd ?? null,
-    stablecoin7dFlowUsd: r.stablecoin_7d_flow_usd ?? null,
-  }));
-}
-
-async function syncSmartMoneyHistoryToDb(symbol: string) {
-  const fetched = await fetchHistoricalSmartMoneySeries(symbol);
-  const upsert = db.prepare(`
-    INSERT INTO smart_money_history (
-      symbol, date, funding_apr_pct, top_trader_ls, crowd_ls, taker_buy_pct,
-      stablecoin_supply_usd, stablecoin_7d_flow_usd, source, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-    ON CONFLICT(symbol, date) DO UPDATE SET
-      funding_apr_pct = COALESCE(excluded.funding_apr_pct, smart_money_history.funding_apr_pct),
-      top_trader_ls = COALESCE(excluded.top_trader_ls, smart_money_history.top_trader_ls),
-      crowd_ls = COALESCE(excluded.crowd_ls, smart_money_history.crowd_ls),
-      taker_buy_pct = COALESCE(excluded.taker_buy_pct, smart_money_history.taker_buy_pct),
-      stablecoin_supply_usd = COALESCE(excluded.stablecoin_supply_usd, smart_money_history.stablecoin_supply_usd),
-      stablecoin_7d_flow_usd = COALESCE(excluded.stablecoin_7d_flow_usd, smart_money_history.stablecoin_7d_flow_usd),
-      source = excluded.source,
-      updated_at = datetime('now')
-  `);
-  const sourceLabel = fetched.sources.join(' + ') || 'Live Sync';
-  const tx = db.transaction(() => {
-    for (const pt of fetched.points) {
-      upsert.run(
-        fetched.symbol,
-        pt.date,
-        pt.fundingAprPct,
-        pt.topTraderLs,
-        pt.crowdLs,
-        pt.takerBuyPct,
-        pt.stablecoinSupplyUsd,
-        pt.stablecoin7dFlowUsd,
-        sourceLabel
-      );
-    }
-  });
-  tx();
-
-  // Best-effort live spot OHLCV refresh so price bars match real live history dates
-  try {
-    const liveSpot = await fetchCryptoSpotBars(fetched.symbol, '1d');
-    if (liveSpot.ok && liveSpot.bars.length >= 30) {
-      storePriceBars(fetched.symbol, '1d', 'forward', liveSpot.bars, liveSpot.providerLabel);
-    }
-  } catch {
-    // Keep cached OHLCV bars if live spot exchange is transiently busy
-  }
-
-  return fetched;
-}
-
-app.post('/api/smart-money/history/sync', requireAuth, rateLimit('smart-money', 25, 60_000), async (req, res) => {
-  const symbolRaw = typeof req.body?.symbol === 'string' ? req.body.symbol.trim().toUpperCase() : 'BTC-USD';
-  if (!/^[A-Z0-9-]{2,16}$/.test(symbolRaw)) {
-    res.status(400).json({ error: 'Invalid crypto symbol format.' });
-    return;
-  }
-  try {
-    const fetched = await syncSmartMoneyHistoryToDb(symbolRaw);
-    res.json({
-      symbol: fetched.symbol,
-      syncedDays: fetched.points.length,
-      sources: fetched.sources,
-      warnings: fetched.warnings,
-    });
-  } catch (err) {
-    res.status(502).json({
-      error: err instanceof Error ? err.message : 'Unable to sync historical smart money series.',
-    });
-  }
-});
-
-const SignalBacktestInputSchema = z.object({
-  symbol: z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{2,16}$/).default('BTC-USD'),
-  baseTrigger: z.enum(['ema_trend', 'donchian_breakout', 'rsi_pullback', 'smart_money_only']).default('ema_trend'),
-  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default('2024-01-01'),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default('2026-12-31'),
-  initialCapital: z.number().min(500).max(10_000_000).default(25000),
-  positionPctEquity: z.number().min(5).max(100).default(40),
-  stopLossPct: z.number().min(1).max(40).default(7),
-  takeProfitPct: z.number().min(2).max(150).default(20),
-  trailingStopPct: z.number().min(0).max(40).default(8),
-  maxHoldBars: z.number().int().min(2).max(180).default(21),
-  commissionBps: z.number().min(0).max(100).default(10),
-  slippageBps: z.number().min(0).max(150).default(15),
-  executionDelayBars: z.number().int().min(1).max(3).default(1),
-  maxFundingAprPct: z.number().min(-50).max(200).nullable().default(30),
-  minFundingSqueezeBonus: z.boolean().default(true),
-  minTopTraderLs: z.number().min(0.3).max(4).nullable().default(null),
-  requireTopAboveCrowd: z.boolean().default(false),
-  minTakerBuyPct: z.number().min(30).max(80).nullable().default(null),
-  requireStablecoinInflow: z.boolean().default(true),
-  forceSync: z.boolean().optional().default(false),
-});
-
-app.post('/api/smart-money/backtest/signal', requireAuth, rateLimit('smart-money', 30, 60_000), async (req, res) => {
-  const parsed = SignalBacktestInputSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid Smart Money backtest input.' });
-    return;
-  }
-  const cfg = parsed.data;
-  const symbol = cfg.symbol.includes('-') ? cfg.symbol : `${cfg.symbol}-USD`;
-
-  try {
-    let history = loadSmartMoneyHistoryFromDb(symbol);
-    let syncSources: string[] = [];
-    if (cfg.forceSync || history.length < 30) {
-      const synced = await syncSmartMoneyHistoryToDb(symbol);
-      syncSources = synced.sources;
-      history = loadSmartMoneyHistoryFromDb(symbol);
-    }
-
-    const bars = loadPriceBars(symbol, '1d', 'forward');
-    const result = runSmartMoneySignalBacktest(bars, history, { ...cfg, symbol });
-    res.json({ result, syncSources });
-  } catch (err) {
-    res.status(500).json({
-      error: err instanceof Error ? err.message : 'Unable to execute Smart Money signal backtest.',
-    });
-  }
-});
-
-const WalletCopyReplayInputSchema = z.object({
-  walletId: z.number().int().positive(),
-  symbol: z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{2,16}$/).optional(),
-  initialCapital: z.number().min(500).max(10_000_000).default(25000),
-  positionPctEquity: z.number().min(5).max(100).default(30),
-  stopLossPct: z.number().min(1).max(40).default(7),
-  takeProfitPct: z.number().min(2).max(150).default(20),
-  trailingStopPct: z.number().min(0).max(40).default(8),
-  maxHoldBars: z.number().int().min(2).max(180).default(14),
-  executionDelayBars: z.number().int().min(0).max(3).default(1),
-  copySlippageBps: z.number().min(0).max(200).default(20),
-  commissionBps: z.number().min(0).max(100).default(10),
-  minEventUsd: z.number().min(1000).max(50_000_000).default(50000),
-  followShorts: z.boolean().default(true),
-  mirrorWalletExits: z.boolean().default(true),
-});
-
-app.post('/api/smart-money/backtest/wallet-copy', requireAuth, rateLimit('smart-money', 25, 60_000), async (req, res) => {
-  const parsed = WalletCopyReplayInputSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid wallet copy-replay input.' });
-    return;
-  }
-  const d = parsed.data;
-  const wallet = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(d.walletId) as any;
-  if (!wallet) {
-    res.status(404).json({ error: 'Watched wallet not found.' });
-    return;
-  }
-
-  const defaultSym =
-    wallet.chain === 'BTC'
-      ? 'BTC-USD'
-      : wallet.chain === 'SOL'
-      ? 'SOL-USD'
-      : wallet.chain === 'BSC'
-      ? 'BNB-USD'
-      : 'ETH-USD';
-  const symbol = d.symbol ? (d.symbol.includes('-') ? d.symbol : `${d.symbol}-USD`) : defaultSym;
-
-  try {
-    const extracted = await fetchWalletHistoricalEvents(
-      wallet.chain as WalletChain,
-      wallet.address,
-      wallet.category,
-      symbol
-    );
-
-    // Ensure up-to-date live OHLCV bars for accurate copy-trade fill replay
-    try {
+app.use(
+  '/api/smart-money',
+  requireAuth,
+  createSmartMoneyRouter({
+    storage: smartMoneyStorage,
+    loadPriceBars: (symbol) => loadPriceBars(symbol, '1d', 'forward'),
+    onRefreshSpotBars: async (symbol) => {
       const liveSpot = await fetchCryptoSpotBars(symbol, '1d');
       if (liveSpot.ok && liveSpot.bars.length >= 30) {
         storePriceBars(symbol, '1d', 'forward', liveSpot.bars, liveSpot.providerLabel);
       }
-    } catch {
-      // Fallback to local SQLite cache
-    }
-    const bars = loadPriceBars(symbol, '1d', 'forward');
-
-    const result = runWalletCopyReplayBacktest(bars, extracted.events, {
-      walletLabel: wallet.label,
-      chain: wallet.chain,
-      symbol,
-      initialCapital: d.initialCapital,
-      positionPctEquity: d.positionPctEquity,
-      stopLossPct: d.stopLossPct,
-      takeProfitPct: d.takeProfitPct,
-      trailingStopPct: d.trailingStopPct,
-      maxHoldBars: d.maxHoldBars,
-      executionDelayBars: d.executionDelayBars,
-      copySlippageBps: d.copySlippageBps,
-      commissionBps: d.commissionBps,
-      minEventUsd: d.minEventUsd,
-      followShorts: d.followShorts,
-      mirrorWalletExits: d.mirrorWalletExits,
-    });
-    result.warnings.push(...extracted.warnings);
-
-    res.json({ result, eventSource: extracted.source, recentEvents: extracted.events.slice(-15).reverse() });
-  } catch (err) {
-    res.status(502).json({
-      error: err instanceof Error ? err.message : 'Unable to replay wallet copy-trade history.',
-    });
-  }
-});
+    },
+    onAudit: (req, action, target, meta) => {
+      writeAuditLog((req as AuthedRequest).user?.username || 'local', action, target, meta);
+    },
+    rateLimitMiddleware: rateLimit,
+  })
+);
 
 // Return clean JSON 404 for unknown API routes instead of falling through to SPA HTML
 app.use('/api', (_req, res) => {

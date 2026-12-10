@@ -13,6 +13,7 @@ import {
   Copy,
   ShieldCheck,
   Calendar,
+  RefreshCw,
   X,
 } from 'lucide-react';
 import { apiFetch, fmtCurrency, fmtPct, fmtPrice, fmtQty, fmtSignedCurrency } from '../lib/api';
@@ -75,6 +76,8 @@ interface PaperOrder {
   status: 'OPEN' | 'CLOSED';
   unrealized_pnl: number;
   stop_risk_dollar: number;
+  mark_source?: string;
+  mark_updated_at?: string;
 }
 
 interface CorrelationResponse {
@@ -193,7 +196,31 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
 
   const paperOrdersQuery = useQuery({
     queryKey: ['paper-orders'],
-    queryFn: () => apiFetch<{ orders: PaperOrder[]; liveTradingEnabled: false }>('/api/paper-orders'),
+    queryFn: () =>
+      apiFetch<{ orders: PaperOrder[]; liveTradingEnabled: false; marksSyncedAt?: string }>('/api/paper-orders'),
+    refetchInterval: activeTab === 'blotter' ? 30_000 : false,
+    staleTime: 15_000,
+  });
+
+  const syncMarksMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<{ orders: PaperOrder[]; syncedCount: number; syncedAt: string }>('/api/paper-orders/sync-marks', {
+        method: 'POST',
+      }),
+    onSuccess: (res) => {
+      setNotice({
+        ok: true,
+        text: `Synced live mark prices for ${res.syncedCount} open paper position${res.syncedCount === 1 ? '' : 's'}.`,
+      });
+      qc.invalidateQueries({ queryKey: ['paper-orders'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+      qc.invalidateQueries({ queryKey: ['risk-portfolio'] });
+    },
+    onError: (err) =>
+      setNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Unable to sync live mark prices.',
+      }),
   });
 
   const correlationQuery = useQuery({
@@ -1164,7 +1191,7 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
               <p className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${totalOpenPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
                 {fmtSignedCurrency(totalOpenPnl)}
               </p>
-              <p className="text-[11px] text-slate-500 mt-0.5">Marked to latest cached close</p>
+              <p className="text-[11px] text-slate-500 mt-0.5">Auto-synced live every 30s</p>
             </div>
             <div className="p-4 rounded-xl bg-[#111827] border border-slate-800">
               <p className="text-xs text-slate-400">Total Capital at Stop</p>
@@ -1176,9 +1203,26 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
           </div>
 
           <div className="rounded-xl bg-[#111827] border border-slate-800 overflow-hidden">
-            <div className="px-4 sm:px-5 py-4 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-              <h2 className="text-sm font-semibold text-slate-100">Active Paper Positions</h2>
-              <span className="text-xs text-slate-400">Adjust trailing stops or close directly into Trade Journal</span>
+            <div className="px-4 sm:px-5 py-4 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-100">Active Paper Positions</h2>
+                <span className="text-xs text-slate-400">
+                  Live auto-synced marks · adjust trailing stops or close directly into Trade Journal
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={syncMarksMutation.isPending || paperOrdersQuery.isFetching}
+                onClick={() => syncMarksMutation.mutate()}
+                className="h-8 px-3 inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#0B0F17] hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 cursor-pointer disabled:opacity-50 whitespace-nowrap self-start sm:self-auto"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 text-emerald-400 ${
+                    syncMarksMutation.isPending || paperOrdersQuery.isFetching ? 'animate-spin' : ''
+                  }`}
+                />
+                <span>{syncMarksMutation.isPending ? 'Syncing...' : 'Sync Live Marks'}</span>
+              </button>
             </div>
 
             {/* Mobile Blotter Card View */}
@@ -1218,7 +1262,10 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                       </div>
                       <div>
                         <span className="text-slate-500 block font-sans">Mark</span>
-                        <span className="text-slate-100">{fmtPrice(po.current_price)}</span>
+                        <span className="text-slate-100 block">{fmtPrice(po.current_price)}</span>
+                        {po.mark_source && (
+                          <span className="text-[10px] font-sans text-slate-500 block truncate">{po.mark_source}</span>
+                        )}
                       </div>
                       <div>
                         <span className="text-slate-500 block font-sans">Stop</span>
@@ -1323,7 +1370,12 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
                           {fmtPrice(po.entry_price)}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-100">
-                          {fmtPrice(po.current_price)}
+                          <div>{fmtPrice(po.current_price)}</div>
+                          {po.mark_source && (
+                            <div className="text-[10px] font-sans text-slate-500 truncate max-w-[140px] ml-auto">
+                              {po.mark_source}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-3 text-right font-mono tabular-nums">
                           {editingStopId === po.id ? (

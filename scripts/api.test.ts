@@ -521,6 +521,87 @@ test('Memecoin Smart Money: live perps (kPEPE normalization), DexScreener multi-
   assert.equal(paperOrder.liveTradingEnabled, false);
 });
 
+test('Paper Blotter auto-syncs live LINK-USD mark price (never synthetic $100 seed price) and supports manual sync-marks', async () => {
+  // Stage a LINK-USD paper position at realistic ~$14.50 entry
+  const createRes = await fetch(`${BASE_URL}/api/paper-orders`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      symbol: 'LINK-USD',
+      direction: 'long',
+      strategy_name: 'Live Mark Sync Verification',
+      entry_price: 14.5,
+      shares: 50,
+      stop_price: 13.2,
+      target_price: 18.0,
+      leverage_factor: 1,
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  const created = (await createRes.json()) as { id: number };
+  assert.ok(created.id > 0);
+
+  try {
+    // GET /api/paper-orders must auto-sync real live mark price (NOT simulated $100 seed close)
+    const listRes = await fetch(`${BASE_URL}/api/paper-orders`);
+    assert.equal(listRes.status, 200);
+    const listBody = (await listRes.json()) as any;
+    const linkOrder = listBody.orders.find((o: any) => o.id === created.id);
+    assert.ok(linkOrder, 'Expected staged LINK-USD paper order in blotter');
+    assert.ok(
+      linkOrder.current_price > 1 && linkOrder.current_price < 60,
+      `Expected live LINK-USD mark price between $1 and $60 (not synthetic ~$100), got $${linkOrder.current_price}`
+    );
+    assert.ok(
+      typeof linkOrder.mark_source === 'string' && linkOrder.mark_source.length > 0,
+      'Expected mark_source metadata on synced order'
+    );
+
+    // Explicit POST /api/paper-orders/sync-marks endpoint succeeds and returns live synced orders
+    const syncRes = await fetch(`${BASE_URL}/api/paper-orders/sync-marks`, { method: 'POST' });
+    assert.equal(syncRes.status, 200);
+    const syncBody = (await syncRes.json()) as any;
+    assert.equal(syncBody.liveTradingEnabled, false);
+    assert.ok(typeof syncBody.syncedCount === 'number' && syncBody.syncedCount >= 1);
+    const syncedLink = syncBody.orders.find((o: any) => o.id === created.id);
+    assert.ok(syncedLink && syncedLink.current_price > 1 && syncedLink.current_price < 60);
+  } finally {
+    // Clean up test order so blotter stays tidy
+    await fetch(`${BASE_URL}/api/paper-orders/${created.id}`, { method: 'DELETE' });
+  }
+});
+
+test('Portable Smart Money module runs completely standalone with zero DB via createSmartMoneyRouter()', async () => {
+  const expressMod = await import('express');
+  const expressApp = expressMod.default();
+  expressApp.use(expressMod.default.json());
+
+  const { createSmartMoneyRouter } = await import('../src/modules/smart-money/index.ts');
+  // Zero arguments -> uses built-in InMemorySmartMoneyStorage with seeded multi-chain wallets
+  expressApp.use('/smart-money', createSmartMoneyRouter());
+
+  const http = await import('node:http');
+  const standaloneServer = http.createServer(expressApp);
+  await new Promise<void>((resolve) => standaloneServer.listen(0, '127.0.0.1', resolve));
+  const { port } = standaloneServer.address() as { port: number };
+  const standaloneUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const walletsRes = await fetch(`${standaloneUrl}/smart-money/wallets`);
+    assert.equal(walletsRes.status, 200);
+    const walletsBody = (await walletsRes.json()) as any;
+    assert.ok(Array.isArray(walletsBody.wallets) && walletsBody.wallets.length >= 7);
+
+    const radarRes = await fetch(`${standaloneUrl}/smart-money/radar?coins=BTC,LINK,PEPE`);
+    assert.equal(radarRes.status, 200);
+    const radarBody = (await radarRes.json()) as any;
+    assert.ok(Array.isArray(radarBody.assets) && radarBody.assets.length >= 2);
+  } finally {
+    await new Promise<void>((resolve) => standaloneServer.close(() => resolve()));
+  }
+});
+
+
 
 
 

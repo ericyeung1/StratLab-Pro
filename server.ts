@@ -38,6 +38,7 @@ import {
   resolveLiveCryptoPricesBatch,
 } from './src/modules/smart-money/index.ts';
 import { fetchYahooHistoricalBars } from './server/yahooService.ts';
+import { createAuthRouter } from './server/routes/auth.ts';
 import { runBacktest } from './src/quant/backtester.ts';
 import { floorQty, isCryptoSymbol, isCryptoUniverse, roundPrice } from './src/quant/cryptoUtils.ts';
 import { computeAllIndicators, computeLatestRsRating, computeSMA, validateOHLCVBars } from './src/quant/indicators.ts';
@@ -153,7 +154,28 @@ interface AuthedRequest extends Request {
   user?: { id: number; username: string; role: string };
 }
 
-function requireAuth(req: AuthedRequest, _res: Response, next: NextFunction): void {
+const LOCAL_NO_AUTH = process.env.LOCAL_NO_AUTH === 'true';
+
+function resolveUser(req: Request): { id: number; username: string; role: string } | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  const rawToken = header.slice('Bearer '.length).trim();
+  if (!rawToken) return null;
+  const row = db
+    .prepare(
+      `SELECT s.expires_at, u.id as user_id, u.username, u.role
+       FROM sessions s
+       JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ? AND u.is_active = 1`
+    )
+    .get(hashSessionToken(rawToken)) as
+    | { expires_at: string; user_id: number; username: string; role: string }
+    | undefined;
+  if (!row || new Date(row.expires_at).getTime() < Date.now()) return null;
+  return { id: row.user_id, username: row.username, role: row.role };
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const header = req.headers.authorization;
   if (header && header.startsWith('Bearer ')) {
     const rawToken = header.slice('Bearer '.length).trim();
@@ -178,7 +200,12 @@ function requireAuth(req: AuthedRequest, _res: Response, next: NextFunction): vo
     }
   }
 
-  req.user = { id: 1, username: 'local', role: 'admin' };
+  if (LOCAL_NO_AUTH) {
+    req.user = { id: 1, username: 'local', role: 'admin' };
+  } else {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
   next();
 }
 
@@ -221,118 +248,7 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-app.get('/api/auth/status', (_req, res) => {
-  const count = (db.prepare(`SELECT COUNT(*) as c FROM users`).get() as { c: number }).c;
-  const settings = db.prepare(`SELECT single_user_mode FROM settings WHERE id = 1`).get() as {
-    single_user_mode: number;
-  };
-  res.json({
-    hasUsers: count > 0,
-    singleUserMode: Boolean(settings?.single_user_mode ?? 1),
-    envPasscodeConfigured: Boolean(process.env.LOCAL_ADMIN_PASSCODE?.trim()),
-  });
-});
-
-const AuthCredsSchema = z.object({
-  username: z
-    .string()
-    .trim()
-    .min(3, 'Username must be at least 3 characters')
-    .max(40)
-    .regex(/^[a-zA-Z0-9._-]+$/, 'Username may only contain letters, numbers, dots, underscores, or hyphens'),
-  password: z.string().min(8, 'Password must be at least 8 characters').max(128),
-});
-
-app.post('/api/auth/register', rateLimit('auth', 20, 60_000), (req, res) => {
-  const parsed = AuthCredsSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid credentials' });
-    return;
-  }
-
-  const count = (db.prepare(`SELECT COUNT(*) as c FROM users`).get() as { c: number }).c;
-  const settings = db.prepare(`SELECT single_user_mode FROM settings WHERE id = 1`).get() as {
-    single_user_mode: number;
-  };
-
-  if (count > 0 && Boolean(settings?.single_user_mode)) {
-    res.status(403).json({
-      error: 'Single-user local mode is enabled and an account already exists. Please sign in.',
-    });
-    return;
-  }
-
-  const existing = db.prepare(`SELECT id FROM users WHERE username = ?`).get(parsed.data.username);
-  if (existing) {
-    res.status(409).json({ error: 'Username already exists.' });
-    return;
-  }
-
-  const { hash, salt } = hashPassword(parsed.data.password);
-  const role = count === 0 ? 'admin' : 'researcher';
-  const result = db
-    .prepare(`INSERT INTO users (username, password_hash, password_salt, role) VALUES (?, ?, ?, ?)`)
-    .run(parsed.data.username, hash, salt, role);
-
-  const userId = Number(result.lastInsertRowid);
-  const session = issueSession(userId);
-  writeAuditLog(parsed.data.username, 'auth.register', 'users', { role });
-
-  res.status(201).json({
-    token: session.token,
-    expiresAt: session.expiresAt,
-    user: { id: userId, username: parsed.data.username, role },
-  });
-});
-
-app.post('/api/auth/login', rateLimit('auth', 30, 60_000), (req, res) => {
-  const parsed = AuthCredsSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Enter a valid username and password (min 8 chars).' });
-    return;
-  }
-
-  const user = db
-    .prepare(`SELECT id, username, password_hash, password_salt, role, is_active FROM users WHERE username = ?`)
-    .get(parsed.data.username) as
-    | { id: number; username: string; password_hash: string; password_salt: string; role: string; is_active: number }
-    | undefined;
-
-  const envPasscode = process.env.LOCAL_ADMIN_PASSCODE?.trim();
-  const envOverrideOk =
-    Boolean(envPasscode) &&
-    user?.role === 'admin' &&
-    envPasscode!.length === parsed.data.password.length &&
-    crypto.timingSafeEqual(Buffer.from(envPasscode!), Buffer.from(parsed.data.password));
-
-  if (!user || !user.is_active || (!envOverrideOk && !verifyPassword(parsed.data.password, user.password_hash, user.password_salt))) {
-    writeAuditLog(parsed.data.username, 'auth.login_failed', 'sessions', {});
-    res.status(401).json({ error: 'Invalid username or password.' });
-    return;
-  }
-
-  const session = issueSession(user.id);
-  writeAuditLog(user.username, 'auth.login', 'sessions', {});
-
-  res.json({
-    token: session.token,
-    expiresAt: session.expiresAt,
-    user: { id: user.id, username: user.username, role: user.role },
-  });
-});
-
-app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
-  const token = (req.headers.authorization || '').slice('Bearer '.length).trim();
-  if (token) {
-    db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(hashSessionToken(token));
-  }
-  writeAuditLog(req.user!.username, 'auth.logout', 'sessions', {});
-  res.json({ ok: true });
-});
-
-app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
-  res.json({ user: req.user });
-});
+app.use('/api/auth', createAuthRouter({ rateLimit, requireAuth, resolveUser, issueSession }));
 
 // ============================================================================
 // DASHBOARD SUMMARY
@@ -529,7 +445,7 @@ app.post('/api/symbols', requireAuth, (req: AuthedRequest, res) => {
   ).run(symbol, name || (cryptoFlag ? `${symbol} (Spot Crypto)` : `${symbol} US Equity`), resolvedClass, exchange, leverage_factor);
 
   const bars = generateHistoricalBars(symbol, '1d', '2019-01-02', '2026-12-01', 'forward');
-  storePriceBars(symbol, '1d', 'forward', bars, cryptoFlag ? 'Crypto 24/7 Cache' : 'Moomoo Cache');
+  storePriceBars(symbol, '1d', 'forward', bars, 'SYNTHETIC (generated demo data)');
   writeAuditLog(req.user!.username, 'symbols.add', symbol, { asset_class: resolvedClass });
 
   res.status(201).json({ symbol, barCount: bars.length });
@@ -579,7 +495,7 @@ app.post('/api/data/download', requireAuth, rateLimit('data', 40, 60_000), async
         liveSource = true;
       } else {
         bars = generateHistoricalBars(symbol, timeframe as Timeframe, startDate, endDate, adjustment as AdjustmentType);
-        providerLabel = 'Crypto 24/7 (Local Cache Fallback)';
+        providerLabel = 'SYNTHETIC (fallback after provider failure)';
         fallbackNote = cryptoRes.warning || yahooFallback.warning;
       }
     }
@@ -597,17 +513,17 @@ app.post('/api/data/download', requireAuth, rateLimit('data', 40, 60_000), async
         liveSource = true;
       } else {
         bars = generateHistoricalBars(symbol, timeframe as Timeframe, startDate, endDate, adjustment as AdjustmentType);
-        providerLabel = 'Crypto 24/7 (Local Cache Fallback)';
+        providerLabel = 'SYNTHETIC (fallback after provider failure)';
         fallbackNote = yahoo.warning || cryptoFallback.warning;
       }
     } else {
       bars = generateHistoricalBars(symbol, timeframe as Timeframe, startDate, endDate, adjustment as AdjustmentType);
-      providerLabel = 'YahooProvider (Local Cache Fallback)';
+      providerLabel = 'SYNTHETIC (fallback after provider failure)';
       fallbackNote = yahoo.warning;
     }
   } else {
     bars = generateHistoricalBars(symbol, timeframe as Timeframe, startDate, endDate, adjustment as AdjustmentType);
-    providerLabel = isCryptoSymbol(symbol) ? 'Crypto 24/7 (Cached)' : 'MoomooProvider (Cached)';
+    providerLabel = 'SYNTHETIC (generated demo data)';
     incrementMoomooQuota(1);
   }
 
@@ -3619,7 +3535,7 @@ function resolveBindConfig(): { port: number; host: string } {
       : undefined;
   return {
     port: cliPort ?? safeEnvPort ?? 3000,
-    host: cliHost || '0.0.0.0',
+    host: LOCAL_NO_AUTH ? '127.0.0.1' : cliHost || '0.0.0.0',
   };
 }
 

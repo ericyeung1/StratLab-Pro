@@ -31,6 +31,7 @@ before(async () => {
     env: {
       ...process.env,
       NODE_ENV: 'production',
+      LOCAL_NO_AUTH: 'true',
       DATA_DIR: tempDataDir,
       PORT: String(TEST_PORT),
     },

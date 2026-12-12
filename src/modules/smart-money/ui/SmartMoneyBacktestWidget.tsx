@@ -180,7 +180,7 @@ export function SmartMoneyBacktestPanel({
   // Mode A: Historical Smart-Money Signal Strategy params
   const [baseTrigger, setBaseTrigger] = useState<'ema_trend' | 'donchian_breakout' | 'rsi_pullback' | 'smart_money_only'>('ema_trend');
   const [startDate, setStartDate] = useState('2024-01-01');
-  const [endDate, setEndDate] = useState('2026-12-31');
+  const [endDate, setEndDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [maxFundingAprPct, setMaxFundingAprPct] = useState<string>('30');
   const [minFundingSqueezeBonus, setMinFundingSqueezeBonus] = useState(true);
   const [minTopTraderLs, setMinTopTraderLs] = useState<string>('');

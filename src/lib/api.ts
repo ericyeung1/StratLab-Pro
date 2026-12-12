@@ -166,12 +166,41 @@ export function csvCell(val: unknown): string {
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
-export function classifyDataSource(provider: string | null | undefined): {
+export function classifyDataSource(
+  provider: string | null | undefined,
+  provenanceClass?: string | null,
+  isQuarantined?: boolean | number | null
+): {
   label: string;
   shortLabel: string;
   isLive: boolean;
   toneClass: string;
 } {
+  const prov = (provenanceClass || '').toUpperCase();
+  const quarantined = Boolean(isQuarantined);
+  if (prov === 'REAL' && !quarantined) {
+    const p = (provider || '').toLowerCase();
+    if (p.includes('csv')) {
+      return { label: 'REAL · CSV Import', shortLabel: 'REAL', isLive: true, toneClass: 'text-sky-400' };
+    }
+    return { label: `REAL · ${provider || 'Verified Feed'}`, shortLabel: 'REAL', isLive: true, toneClass: 'text-emerald-400' };
+  }
+  if (prov === 'SYNTHETIC') {
+    return {
+      label: quarantined ? 'SYNTHETIC (Quarantined Demo)' : 'SYNTHETIC Demo',
+      shortLabel: 'SYNTHETIC',
+      isLive: false,
+      toneClass: 'text-amber-400',
+    };
+  }
+  if (prov === 'UNKNOWN') {
+    return {
+      label: quarantined ? 'UNKNOWN (Quarantined Legacy)' : 'UNKNOWN Provenance',
+      shortLabel: 'UNKNOWN',
+      isLive: false,
+      toneClass: 'text-rose-400',
+    };
+  }
   const p = (provider || '').toLowerCase();
   if (p.includes('binance') || p.includes('coinbase')) {
     return { label: 'Live Crypto', shortLabel: 'Live', isLive: true, toneClass: 'text-emerald-400' };
@@ -182,7 +211,7 @@ export function classifyDataSource(provider: string | null | undefined): {
   if (p.includes('csv')) {
     return { label: 'CSV Import', shortLabel: 'CSV', isLive: true, toneClass: 'text-sky-400' };
   }
-  return { label: 'Simulated Seed', shortLabel: 'Simulated', isLive: false, toneClass: 'text-amber-400' };
+  return { label: 'SYNTHETIC / Unverified', shortLabel: 'SYNTHETIC', isLive: false, toneClass: 'text-amber-400' };
 }
 
 export function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {

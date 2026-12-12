@@ -8,6 +8,7 @@ import {
 } from 'express';
 import { z } from 'zod';
 import { db, hashPassword, hashSessionToken, verifyPassword, writeAuditLog } from '../db.ts';
+import { isLocalNoAuthEnabled } from '../middleware/auth.ts';
 
 export interface SessionUser {
   id: number;
@@ -45,9 +46,17 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
     const settings = db.prepare(`SELECT single_user_mode FROM settings WHERE id = 1`).get() as {
       single_user_mode: number;
     };
+    const singleUserMode = Boolean(settings?.single_user_mode ?? 1);
+    const registrationPolicy =
+      count === 0 ? 'bootstrap_open' : singleUserMode ? 'disabled_single_user' : 'admin_only';
+
+    const noAuth = process.env.NODE_ENV !== 'production' && isLocalNoAuthEnabled();
     res.json({
       hasUsers: count > 0,
-      singleUserMode: Boolean(settings?.single_user_mode ?? 1),
+      singleUserMode,
+      registrationPolicy,
+      localLogin: !noAuth,
+      localNoAuth: noAuth,
       envPasscodeConfigured: Boolean(process.env.LOCAL_ADMIN_PASSCODE?.trim()),
     });
   });
@@ -59,46 +68,67 @@ export function createAuthRouter(deps: AuthRouterDeps): Router {
       return;
     }
 
-    const count = (db.prepare(`SELECT COUNT(*) as c FROM users`).get() as { c: number }).c;
-    const settings = db.prepare(`SELECT single_user_mode FROM settings WHERE id = 1`).get() as {
-      single_user_mode: number;
-    };
-
-    if (count > 0) {
-      const caller = resolveUser(req);
-      if (!caller || caller.role !== 'admin') {
-        res.status(403).json({ error: 'Only an admin can create additional accounts.' });
-        return;
-      }
-    }
-
-    if (count > 0 && Boolean(settings?.single_user_mode)) {
-      res.status(403).json({
-        error: 'Single-user local mode is enabled and an account already exists. Please sign in.',
-      });
-      return;
-    }
-
-    const existing = db.prepare(`SELECT id FROM users WHERE username = ?`).get(parsed.data.username);
-    if (existing) {
-      res.status(409).json({ error: 'Username already exists.' });
-      return;
-    }
-
+    const caller = resolveUser(req);
     const { hash, salt } = hashPassword(parsed.data.password);
-    const role = count === 0 ? 'admin' : 'researcher';
-    const result = db
-      .prepare(`INSERT INTO users (username, password_hash, password_salt, role) VALUES (?, ?, ?, ?)`)
-      .run(parsed.data.username, hash, salt, role);
 
-    const userId = Number(result.lastInsertRowid);
-    const session = issueSession(userId);
-    writeAuditLog(parsed.data.username, 'auth.register', 'users', { role });
+    type RegOutcome =
+      | { ok: true; userId: number; role: string }
+      | { ok: false; status: number; error: string };
+
+    const registerTx = db.transaction((): RegOutcome => {
+      const count = (db.prepare(`SELECT COUNT(*) as c FROM users`).get() as { c: number }).c;
+      const settings = db.prepare(`SELECT single_user_mode FROM settings WHERE id = 1`).get() as {
+        single_user_mode: number;
+      };
+      const singleUserMode = Boolean(settings?.single_user_mode ?? 1);
+
+      if (count > 0 && singleUserMode) {
+        return {
+          ok: false,
+          status: 403,
+          error:
+            'Single-user mode is enabled and the initial admin account already exists. Registration is disabled.',
+        };
+      }
+
+      if (count > 0) {
+        if (!caller) {
+          return { ok: false, status: 403, error: 'Only an authenticated admin can create additional accounts.' };
+        }
+        if (caller.role !== 'admin') {
+          return { ok: false, status: 403, error: 'Admin role is required to create additional accounts.' };
+        }
+      }
+
+      const existing = db.prepare(`SELECT id FROM users WHERE username = ?`).get(parsed.data.username);
+      if (existing) {
+        return { ok: false, status: 409, error: 'Username already exists.' };
+      }
+
+      const role = count === 0 ? 'admin' : 'researcher';
+      const result = db
+        .prepare(`INSERT INTO users (username, password_hash, password_salt, role) VALUES (?, ?, ?, ?)`)
+        .run(parsed.data.username, hash, salt, role);
+
+      return { ok: true, userId: Number(result.lastInsertRowid), role };
+    });
+
+    const outcome = registerTx.immediate();
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    const session = issueSession(outcome.userId);
+    writeAuditLog(caller?.username || parsed.data.username, 'auth.register', 'users', {
+      username: parsed.data.username,
+      role: outcome.role,
+    });
 
     res.status(201).json({
       token: session.token,
       expiresAt: session.expiresAt,
-      user: { id: userId, username: parsed.data.username, role },
+      user: { id: outcome.userId, username: parsed.data.username, role: outcome.role },
     });
   });
 

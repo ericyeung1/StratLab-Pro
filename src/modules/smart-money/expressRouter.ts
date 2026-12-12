@@ -22,6 +22,7 @@ import {
   fetchWhaleTape,
   isValidWalletAddress,
 } from './services.ts';
+import { CollectorController, CollectorStoppedError } from './collectorControl.ts';
 import { InMemorySmartMoneyStorage } from './storage.ts';
 import type { OHLCVBar, SmartMoneyStorageAdapter, WalletChain } from './types.ts';
 import { roundPrice } from './utils.ts';
@@ -29,6 +30,10 @@ import { roundPrice } from './utils.ts';
 export interface CreateSmartMoneyRouterOptions {
   /** Persistence adapter (defaults to zero-DB InMemorySmartMoneyStorage) */
   storage?: SmartMoneyStorageAdapter;
+  /** Optional collector lifecycle controller for stop-and-drain cutover fencing */
+  collector?: CollectorController;
+  /** Optional admin guard middleware for collector control endpoints */
+  requireAdminMiddleware?: RequestHandler;
   /** Optional historical 1D OHLCV bar loader (defaults to live Coinbase Exchange 1D candle fetch) */
   loadPriceBars?: (symbol: string) => Promise<OHLCVBar[]> | OHLCVBar[];
   /** Optional hook called during history sync / wallet replay to refresh host OHLCV cache */
@@ -62,7 +67,7 @@ const SignalBacktestInputSchema = z.object({
   symbol: z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{2,16}$/).default('BTC-USD'),
   baseTrigger: z.enum(['ema_trend', 'donchian_breakout', 'rsi_pullback', 'smart_money_only']).default('ema_trend'),
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default('2024-01-01'),
-  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default('2026-12-31'),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default(() => new Date().toISOString().slice(0, 10)),
   initialCapital: z.number().min(500).max(10_000_000).default(25000),
   positionPctEquity: z.number().min(5).max(100).default(40),
   stopLossPct: z.number().min(1).max(40).default(7),
@@ -159,9 +164,77 @@ async function fetchStandaloneCoinbaseDailyBars(symbol: string): Promise<OHLCVBa
 export function createSmartMoneyRouter(options: CreateSmartMoneyRouterOptions = {}): express.Router {
   const router = express.Router();
   const storage: SmartMoneyStorageAdapter = options.storage ?? new InMemorySmartMoneyStorage(true);
+  const collector = options.collector ?? new CollectorController();
+  const requireAdmin: RequestHandler =
+    options.requireAdminMiddleware ??
+    ((_req, _res, next) => {
+      next();
+    });
   const limit = options.rateLimitMiddleware ?? createBuiltInRateLimiter;
   const loadBars = options.loadPriceBars ?? fetchStandaloneCoinbaseDailyBars;
   const audit = options.onAudit;
+
+  const sendCollectorError = (res: Response, err: unknown, fallbackStatus: number, fallbackMsg: string) => {
+    if (err instanceof CollectorStoppedError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code });
+      return;
+    }
+    res.status(fallbackStatus).json({
+      error: err instanceof Error ? err.message : fallbackMsg,
+    });
+  };
+
+  // --- Admin Collector Stop-and-Drain Controls (Stage S05 Sole-Writer Fence) ---
+  router.get('/admin/collector/status', requireAdmin, (_req, res) => {
+    res.json(collector.getStatus());
+  });
+
+  router.post('/admin/collector/stop', requireAdmin, async (req, res) => {
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 160)
+        : 'admin stop-and-drain';
+    const status = await collector.stopAndDrain(reason);
+    audit?.(req, 'smart_money.collector_stop', 'collector', { reason, stoppedAt: status.stoppedAt });
+    res.json(status);
+  });
+
+  router.post('/admin/collector/start', requireAdmin, (req, res) => {
+    try {
+      const status = collector.start();
+      audit?.(req, 'smart_money.collector_start', 'collector', {});
+      res.json(status);
+    } catch (err) {
+      sendCollectorError(res, err, 409, 'Unable to start collector.');
+    }
+  });
+
+  // --- Stage S06 Cutover Read-Only Source Fence Controls ---
+  router.post('/admin/cutover/readonly', requireAdmin, async (req, res) => {
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 160)
+        : 'cutover ownership transferred to Terminal';
+    const checkpointDigest =
+      typeof req.body?.checkpointDigest === 'string' && /^[a-f0-9]{64}$/i.test(req.body.checkpointDigest.trim())
+        ? req.body.checkpointDigest.trim().toLowerCase()
+        : null;
+    const status = await collector.setReadOnly(reason, checkpointDigest);
+    audit?.(req, 'smart_money.cutover_readonly', 'collector', {
+      reason,
+      checkpointDigest: status.checkpointDigest,
+      writerOwner: status.writerOwner,
+    });
+    res.json(status);
+  });
+
+  router.post('/admin/cutover/release', requireAdmin, (req, res) => {
+    const status = collector.releaseReadOnly();
+    audit?.(req, 'smart_money.cutover_release', 'collector', {
+      reason: typeof req.body?.reason === 'string' ? req.body.reason.slice(0, 160) : 'rollback release',
+    });
+    res.json(status);
+  });
 
   router.get('/radar', limit('smart-money', 60, 60_000), async (req, res) => {
     try {
@@ -232,6 +305,13 @@ export function createSmartMoneyRouter(options: CreateSmartMoneyRouterOptions = 
   });
 
   router.post('/wallets', limit('smart-money', 30, 60_000), async (req, res) => {
+    if (collector.isReadOnly()) {
+      res.status(409).json({
+        error: 'Smart Money source tables are read-only after operational ownership cutover to Terminal.',
+        code: 'SOURCE_READ_ONLY',
+      });
+      return;
+    }
     const parsed = SmartWalletCreateSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid wallet input.' });
@@ -260,11 +340,13 @@ export function createSmartMoneyRouter(options: CreateSmartMoneyRouterOptions = 
         notes: d.notes,
       });
 
-      if (d.syncNow) {
+      if (d.syncNow && collector.isAcceptingWrites()) {
         try {
-          const activity = await fetchWalletLiveActivity(wallet.id, d.chain, d.address, d.label);
-          const refreshed = await storage.saveWalletSnapshot(wallet.id, activity.snapshot);
-          if (refreshed) wallet = refreshed;
+          await collector.runTask(async () => {
+            const activity = await fetchWalletLiveActivity(wallet.id, d.chain, d.address, d.label);
+            const refreshed = await storage.saveWalletSnapshot(wallet.id, activity.snapshot);
+            if (refreshed) wallet = refreshed;
+          });
         } catch {
           // Keep newly added wallet saved even if upstream explorer is transiently busy
         }
@@ -282,6 +364,13 @@ export function createSmartMoneyRouter(options: CreateSmartMoneyRouterOptions = 
   });
 
   router.patch('/wallets/:id', async (req, res) => {
+    if (collector.isReadOnly()) {
+      res.status(409).json({
+        error: 'Smart Money source tables are read-only after operational ownership cutover to Terminal.',
+        code: 'SOURCE_READ_ONLY',
+      });
+      return;
+    }
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid wallet ID.' });
@@ -301,6 +390,13 @@ export function createSmartMoneyRouter(options: CreateSmartMoneyRouterOptions = 
   });
 
   router.delete('/wallets/:id', async (req, res) => {
+    if (collector.isReadOnly()) {
+      res.status(409).json({
+        error: 'Smart Money source tables are read-only after operational ownership cutover to Terminal.',
+        code: 'SOURCE_READ_ONLY',
+      });
+      return;
+    }
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ error: 'Invalid wallet ID.' });
@@ -328,38 +424,47 @@ export function createSmartMoneyRouter(options: CreateSmartMoneyRouterOptions = 
     }
     try {
       const activity = await fetchWalletLiveActivity(wallet.id, wallet.chain as WalletChain, wallet.address, wallet.label);
-      const refreshed = (await storage.saveWalletSnapshot(wallet.id, activity.snapshot)) ?? wallet;
+      let refreshed = wallet;
+      if (collector.isAcceptingWrites()) {
+        refreshed =
+          (await collector.runTask(async () => storage.saveWalletSnapshot(wallet.id, activity.snapshot))) ?? wallet;
+      }
       res.json({ ...activity, wallet: refreshed });
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to inspect live wallet activity.',
-      });
+      sendCollectorError(res, err, 502, 'Unable to inspect live wallet activity.');
     }
   });
 
   router.post('/wallets/refresh-all', limit('smart-money', 20, 60_000), async (_req, res) => {
-    const rows = await storage.listWallets();
-    const warnings: string[] = [];
+    try {
+      const payload = await collector.runTask(async () => {
+        const rows = await storage.listWallets();
+        const warnings: string[] = [];
 
-    for (let i = 0; i < rows.length; i += 3) {
-      const batch = rows.slice(i, i + 3);
-      await Promise.all(
-        batch.map(async (row) => {
-          try {
-            const act = await fetchWalletLiveActivity(row.id, row.chain as WalletChain, row.address, row.label);
-            await storage.saveWalletSnapshot(row.id, act.snapshot);
-            if (act.snapshot.warning) {
-              warnings.push(`${row.label}: ${act.snapshot.warning}`);
-            }
-          } catch (err) {
-            warnings.push(`${row.label}: ${err instanceof Error ? err.message : 'refresh error'}`);
-          }
-        })
-      );
+        for (let i = 0; i < rows.length; i += 3) {
+          const batch = rows.slice(i, i + 3);
+          await Promise.all(
+            batch.map(async (row) => {
+              try {
+                const act = await fetchWalletLiveActivity(row.id, row.chain as WalletChain, row.address, row.label);
+                await storage.saveWalletSnapshot(row.id, act.snapshot);
+                if (act.snapshot.warning) {
+                  warnings.push(`${row.label}: ${act.snapshot.warning}`);
+                }
+              } catch (err) {
+                warnings.push(`${row.label}: ${err instanceof Error ? err.message : 'refresh error'}`);
+              }
+            })
+          );
+        }
+
+        const updated = await storage.listWallets();
+        return { wallets: updated, warnings, refreshedAt: new Date().toISOString() };
+      });
+      res.json(payload);
+    } catch (err) {
+      sendCollectorError(res, err, 502, 'Unable to refresh watched wallets.');
     }
-
-    const updated = await storage.listWallets();
-    res.json({ wallets: updated, warnings, refreshedAt: new Date().toISOString() });
   });
 
   router.get('/signals', async (_req, res) => {
@@ -369,42 +474,45 @@ export function createSmartMoneyRouter(options: CreateSmartMoneyRouterOptions = 
 
   router.post('/signals/detect', limit('smart-money', 25, 60_000), async (_req, res) => {
     try {
-      const wallets = await storage.listWallets();
-      const result = await detectLiveSmartMoneySignals(
-        wallets.map((w) => ({
-          id: w.id,
-          label: w.label,
-          chain: w.chain,
-          address: w.address,
-          category: w.category,
-        }))
-      );
-      const persisted = await storage.upsertSignals(result.signals);
-      res.json({
-        scannedAt: result.scannedAt,
-        checkedChains: result.checkedChains,
-        newlyDetected: result.signals.length,
-        signals: persisted,
+      const payload = await collector.runTask(async () => {
+        const wallets = await storage.listWallets();
+        const result = await detectLiveSmartMoneySignals(
+          wallets.map((w) => ({
+            id: w.id,
+            label: w.label,
+            chain: w.chain,
+            address: w.address,
+            category: w.category,
+          }))
+        );
+        const persisted = await storage.upsertSignals(result.signals);
+        return {
+          scannedAt: result.scannedAt,
+          checkedChains: result.checkedChains,
+          newlyDetected: result.signals.length,
+          signals: persisted,
+        };
       });
+      res.json(payload);
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to scan multi-chain smart money signals.',
-      });
+      sendCollectorError(res, err, 502, 'Unable to scan multi-chain smart money signals.');
     }
   });
 
   async function syncHistory(symbolRaw: string) {
-    const fetched = await fetchHistoricalSmartMoneySeries(symbolRaw);
-    const sourceLabel = fetched.sources.join(' + ') || 'Live Sync';
-    await storage.upsertHistory(fetched.symbol, fetched.points, sourceLabel);
-    if (options.onRefreshSpotBars) {
-      try {
-        await options.onRefreshSpotBars(fetched.symbol);
-      } catch {
-        // Keep cached OHLCV bars if live spot exchange is transiently busy
+    return collector.runTask(async () => {
+      const fetched = await fetchHistoricalSmartMoneySeries(symbolRaw);
+      const sourceLabel = fetched.sources.join(' + ') || 'Live Sync';
+      await storage.upsertHistory(fetched.symbol, fetched.points, sourceLabel);
+      if (options.onRefreshSpotBars) {
+        try {
+          await options.onRefreshSpotBars(fetched.symbol);
+        } catch {
+          // Keep cached OHLCV bars if live spot exchange is transiently busy
+        }
       }
-    }
-    return fetched;
+      return fetched;
+    });
   }
 
   router.post('/history/sync', limit('smart-money', 25, 60_000), async (req, res) => {
@@ -422,9 +530,7 @@ export function createSmartMoneyRouter(options: CreateSmartMoneyRouterOptions = 
         warnings: fetched.warnings,
       });
     } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Unable to sync historical smart money series.',
-      });
+      sendCollectorError(res, err, 502, 'Unable to sync historical smart money series.');
     }
   });
 

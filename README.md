@@ -1,131 +1,122 @@
-# ApexSwing Lab — Private Local-First Swing Trading Strategy Lab
+# StratLab Pro — Quantitative Strategy Research & Validation Platform
 
-A private, local-first quantitative swing-trading research workspace built for Windows desktop and mobile browsers. **Live automated trading is disabled by default**; this platform focuses strictly on historical market-data research, declarative YAML strategy versioning, event-driven backtesting, parameter stability heatmaps, walk-forward + holdout validation, portfolio risk simulation, trade journaling, and multi-provider AI research assistance.
+A local-first quantitative swing-trading and crypto research workspace built on **Node.js 22**, **TypeScript**, **Express**, **SQLite (`better-sqlite3`)**, and **React + Vite + Tailwind CSS**.
+
+**Live automated order execution is not implemented and is permanently disabled.** StratLab Pro reports its real effective capability (`liveTrading.supported: false`, `liveTrading.enabled: false`) on `/api/health` and `/api/capabilities`, regardless of environment overrides.
 
 ---
 
-## Architecture Diagram
+## Architecture Overview
 
 ```text
 +-------------------------------------------------------------------------+
-| Responsive Dark-Mode Web UI (React + TypeScript + Vite + Tailwind +     |
-| TanStack Query + Recharts) — Desktop Sidebar & Mobile Bottom/Drawer Nav |
+| Responsive Dark-Mode Web UI (React 19 + TypeScript + Vite + Tailwind +  |
+| TanStack Query + Recharts) — Canonical URL Routing (/research/*)        |
 +-----------------------------------+-------------------------------------+
-                                    | REST API (Bearer Token in Memory)
+                                    | REST API & SSE (Bearer Token in Memory)
                                     v
 +-------------------------------------------------------------------------+
-| API Layer                                                               |
-|  • Preview / Full-Stack Node Runtime: Express (server.ts, port 3000)    |
-|  • Windows Local Python Runtime: FastAPI (backend/app/main.py, :8000)   |
-+-------------+-----------------------+-----------------------+-----------+
-              |                       |                       |
-              v                       v                       v
-+-----------------------+ +-----------------------+ +---------------------+
-| MarketDataProvider    | | Deterministic Quant   | | AI Research Service |
-| • MoomooProvider      | | Engine                | | • Google Gemini     |
-|   (OAuth 2.1 PKCE +   | | • Next-Bar-Open Fills | | • xAI Grok          |
-|    OpenD fallback)    | | • Stop-First Rule     | | • OpenRouter        |
-| • YahooProvider       | | • Backtesting.py +    | | (Server-Side Keys,  |
-| • CSVProvider         | |   VectorBT Adapter    | |  Draft-Only Safety) |
-+-----------+-----------+ +-----------+-----------+ +---------------------+
-            |                         |
-            v                         v
+| Node.js 22 API Server (server.ts -> server/app.ts, port 3000)           |
+|  • Auth & RBAC (server/routes/auth.ts, scrypt + SHA-256 session tokens) |
+|  • Provenance-Gated Market Data (server/routes/marketData.ts)           |
+|  • Strategies, Backtests, Optimization, Validation & Durable Jobs API   |
+|  • Immutable Historical Smart Money Snapshots (/api/smart-money/snapshots)|
+|  • Draft-Only AI Research Adapter (Literoute / OmniRoute backend-only)  |
++-------------------+-------------------------------+---------------------+
+                    |                               |
+                    v                               v
++---------------------------------------+ +-------------------------------+
+| Out-of-Loop Research Job Worker       | | Deterministic Quant Engine    |
+| (server/jobs/worker.ts)               | | (src/quant/*)                 |
+| • Atomic SQLite claim & worker leases | | • Next-bar-open execution     |
+| • Heartbeat renewal & crash recovery  | | • Stop-first intra-bar rule   |
+| • Safe mid-run cancel checkpoints     | | • Walk-forward + holdout gate |
++-------------------+-------------------+ +---------------+---------------+
+                    |                                     |
+                    v                                     v
 +-------------------------------------------------------------------------+
-| Local Storage (./data/)                                                 |
-|  • SQLite (21 tables: users, symbols, datasets, price_bars, strategies, |
-|    strategy_versions, backtest_runs/trades, optimization_runs/results,  |
-|    validation_runs/windows, ai_threads/messages/usage, journal_trades,  |
-|    journal_attachments, paper_orders, audit_logs, settings)             |
-|  • Parquet Historical OHLCV Cache (./data/parquet/{adjustment}/{tf}/)   |
+| Local SQLite Database (./data/swing_lab.db, WAL mode)                   |
+| • Users, sessions, symbols, datasets (REAL/SYNTHETIC/UNKNOWN provenance)|
+| • Strategies/versions, backtests, optimizations, validations, journal   |
+| • Durable `research_jobs`, immutable `smart_money_snapshots`, audit log |
 +-------------------------------------------------------------------------+
 ```
+
+### Cross-Platform Ownership Boundary
+- **StratLab Pro (this repository):** Strategy versions, immutable provenance-tracked datasets, backtests, parameter optimization, walk-forward validation, risk simulation, research journal, paper blotter, and point-in-time historical Smart Money snapshot research.
+- **Terminal (separate workspace):** Live interactive charts/replay, live market screening, and live Smart Money operational collectors/alerts. Configure `TERMINAL_WEB_URL` to enable deep-link handoffs from StratLab Pro into Terminal `/workspace`.
+- **Literoute (separate AI gateway):** Model keys, routing, and provider retries. StratLab Pro calls Literoute strictly from its backend and treats all AI output as schema-validated drafts only.
 
 ---
 
-## Windows Local Setup Instructions
+## Local Setup & Commands
 
 ### Prerequisites
-- Windows 10/11 with PowerShell
-- Python 3.11+ (`python --version`)
-- Node.js 20+ (`node --version`)
+- **Node.js 22.x** (`node --version` -> `v22.x`) and **npm**
 
 ### 1. Install Dependencies
-```powershell
-.\scripts\install.ps1
+```bash
+npm ci
 ```
 
-### 2. Configure Local Environment Secrets
-Edit `.env` (copied automatically from `.env.example`, never committed to Git):
-- `GEMINI_API_KEY` — Google Gemini API key
-- `XAI_API_KEY` — xAI Grok API key (optional)
-- `OPENROUTER_API_KEY` — OpenRouter API key (optional)
-- `MOOMOO_CLIENT_ID` — Moomoo OAuth 2.1 + PKCE client ID (optional; or run OpenD locally on `127.0.0.1:11111`)
-
-### 3. Initialize SQLite Database & Parquet Directories
-```powershell
-.\scripts\init_db.ps1
+### 2. Configure Environment
+Copy `.env.example` to `.env` and fill in only the optional integrations you use (never commit `.env`):
+```bash
+cp .env.example .env
 ```
 
-### 4. Start Backend (`http://localhost:8000`) & Frontend (`http://localhost:5173`)
-In Terminal 1:
-```powershell
-.\scripts\run_backend.ps1
-```
-In Terminal 2:
-```powershell
-.\scripts\run_frontend.ps1
-```
-
-Alternatively, to run the integrated all-in-one full-stack Node/Express + SQLite preview server on `http://localhost:3000`:
-```powershell
+### 3. Run the Server & Out-of-Loop Worker
+Start the integrated API + frontend server on `http://localhost:3000`:
+```bash
 npm run dev
 ```
 
-### 5. Run Tests
-```powershell
-.\scripts\run_tests.ps1
+In a second shell, run the standalone durable research job worker outside the HTTP event loop:
+```bash
+npm run worker
+```
+
+### 4. Production Build & Start
+```bash
+npm run build
+NODE_ENV=production npm start
+```
+
+### 5. Typecheck & Tests
+```bash
+npm run lint          # TypeScript strict check (tsc --noEmit)
+npm test              # Pure quant engine unit tests
+npm run test:api      # Integration API tests
+npm run test:all      # Full quant + S01-S09 + contract + API test suite
+```
+
+### 6. Docker
+```bash
+docker compose up --build
 ```
 
 ---
 
-## REST API Contract Summary
+## Core REST & SSE Contracts
 
-All protected endpoints require `Authorization: Bearer <token>` (issued by `/api/auth/register` or `/api/auth/login`).
+All protected endpoints require `Authorization: Bearer <token>` issued by `/api/auth/register` or `/api/auth/login`.
 
+- **Health & Capabilities**: `GET /api/health`, `GET /api/capabilities`
 - **Auth**: `GET /api/auth/status`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`
-- **Dashboard & Settings**: `GET /api/dashboard`, `GET /api/settings`, `PUT /api/settings`, `GET /api/backup/export`, `POST /api/backup/restore`, `GET /api/audit-logs`
-- **Symbols & Market Data**: `GET /api/symbols`, `POST /api/symbols`, `DELETE /api/symbols/{symbol}`, `POST /api/data/download`, `POST /api/data/import-csv`, `GET /api/data/status/{symbol}`, `GET /api/data/candles`, `GET /api/data/export-csv`
-- **Strategies**: `GET /api/strategies`, `POST /api/strategies`, `GET /api/strategies/{id}`, `PUT /api/strategies/{id}`, `DELETE /api/strategies/{id}`, `POST /api/strategies/{id}/versions`, `POST /api/strategies/{id}/duplicate`, `POST /api/strategies/validate-yaml`
-- **Research Engines**: `POST /api/backtests`, `GET /api/backtests/{id}`, `GET /api/backtests/{id}/trades`, `POST /api/optimizations`, `GET /api/optimizations/{id}`, `POST /api/validations`, `GET /api/validations/{id}`, `POST /api/strategies/{id}/approve-validation`
-- **Risk & Paper Positions**: `POST /api/risk/simulate`, `GET /api/risk/position-size`, `GET /api/risk/portfolio`, `GET /api/paper-orders`
-- **Trade Journal**: `GET /api/journal/trades`, `POST /api/journal/trades`, `PUT /api/journal/trades/{id}`, `DELETE /api/journal/trades/{id}`, `POST /api/journal/import`, `GET /api/journal/summary`
-- **AI Assistant**: `GET /api/ai/providers`, `POST /api/ai/chat`, `POST /api/ai/strategy-draft`, `GET /api/ai/threads`, `GET /api/ai/threads/{id}`
-- **Moomoo Integration**: `GET /api/moomoo/status`, `POST /api/moomoo/connect`, `POST /api/moomoo/disconnect`, `GET /api/moomoo/quota`
+- **Datasets & Provenance**: `GET /api/symbols`, `POST /api/symbols`, `DELETE /api/symbols/:symbol`, `POST /api/data/download`, `POST /api/data/import-csv`, `GET /api/data/candles`, `GET /api/data/export-csv`
+- **Strategies**: `GET /api/strategies`, `POST /api/strategies`, `GET /api/strategies/:id`, `PUT /api/strategies/:id`, `DELETE /api/strategies/:id`, `POST /api/strategies/:id/versions`, `POST /api/strategies/validate-yaml`
+- **Research & Durable Jobs**: `POST /api/backtests`, `GET /api/backtests/:id`, `POST /api/optimizations`, `POST /api/validations`, `GET /api/jobs`, `POST /api/jobs`, `GET /api/jobs/:id`, `GET /api/jobs/:id/stream` (SSE), `POST /api/jobs/:id/cancel`
+- **Historical Smart Money Snapshots**: `GET /api/smart-money/snapshots`, `POST /api/smart-money/snapshots/import`, `POST /api/smart-money/snapshots/import-from-terminal`, `POST /api/smart-money/snapshots/:id/backtest`
+- **Risk, Paper Blotter & Journal**: `POST /api/risk/simulate`, `GET /api/paper-orders`, `GET /api/journal/trades`, `GET /api/journal/summary`
+- **AI Assistant**: `GET /api/ai/providers`, `POST /api/ai/chat`, `POST /api/ai/strategy-draft`, `GET /api/ai/threads`
+- **Settings & Audit**: `GET /api/settings`, `PUT /api/settings`, `GET /api/backup/export`, `GET /api/audit-logs`
 
 ---
 
-## Security Notes
+## Security & Research Integrity Notes
 
-- **Password Hashing**: Local accounts use salted `scrypt` (Node runtime) / `Argon2id` (Python runtime) with constant-time comparison. No default or hardcoded passwords are seeded; first launch presents an inline local admin account setup flow.
-- **Session Handling**: Bearer session tokens are hashed (`SHA-256`) before storage in SQLite and kept strictly in React memory on the client (never written to `localStorage` or `sessionStorage`).
-- **Secrets Isolation**: AI provider API keys and Moomoo OAuth tokens are read strictly from server environment variables / server memory and never returned to frontend responses or logs.
-- **Live Trading Lock**: `LIVE_TRADING_ENABLED=false` is enforced across API and domain layers.
-- **SQL & CSV Hygiene**: All SQLite queries use parameterized bindings; CSV exports neutralize formula injection (`=`, `+`, `-`, `@`).
-
----
-
-## Implemented Features & Known Limitations
-
-### Implemented
-- Full 10-page responsive dark-mode web app (Dashboard, Market Data, Strategy Library, Backtest, Optimization, Validation, Risk Simulator, Trade Journal, AI Assistant drawer + page, Settings).
-- Preloaded default symbols (`SOXL`, `SOXS`, `QQQ`, `SPY`, `TSLA`) with daily/intraday cache, Candlestick + EMA/SMA/BB/VWAP + Volume + MACD + Stoch RSI charts, and OHLCV integrity checks.
-- Event-driven next-bar-open backtesting engine with stop-first intra-bar resolution, commissions/slippage, monthly returns, regime breakdown, and reproducibility hashing.
-- 2D Parameter Optimization Heatmap with 3×3 neighborhood plateau stability scoring and explicit overfitting warnings.
-- Walk-Forward Validation (rolling/anchored, purge/embargo) with locked Final Holdout, cost stress tests, Monte Carlo 200-run trade reshuffling, and gated Strategy Validation approval.
-- Multi-provider AI assistant (Gemini, Grok, OpenRouter) with thread persistence, token/cost/latency tracking, and schema-validated Draft YAML extraction.
-- Python FastAPI + SQLAlchemy (21 tables) + Alembic + Backtesting.py/VectorBT adapter + Parquet cache + Windows PowerShell scripts.
-
-### Known Limitations
-- Live Moomoo historical K-line fetching requires user-supplied Moomoo OAuth 2.1 client credentials or a locally running OpenD gateway on Windows; otherwise the app operates seamlessly on its local deterministic OHLCV cache and CSV/Yahoo fallback.
-- VectorBT parallel portfolio sweep adapter is defined as an interface (`BacktestEngineAdapter`) ready for drop-in extension beyond the initial single-strategy Backtesting.py / event-driven engine.
-- Journal screenshot attachments store metadata/file references; binary image upload storage can be added in a subsequent release.
+- **Fail-Closed Auth**: Missing, malformed, expired, or revoked tokens return `401`. Single-user setups disable anonymous registration after first admin bootstrap; `LOCAL_NO_AUTH=true` is loopback-only and refused in production.
+- **Provenance Quarantine**: Synthetic or ambiguous (`UNKNOWN`) datasets are quarantined and blocked from backtests/optimizations/validations (`422`) unless explicit demo opt-in is passed and labeled across API, UI, and exports.
+- **Point-in-Time Snapshot Research**: Smart Money snapshot backtests filter strictly on `available_at <= decisionTime`, block unknown availability (`422`) and date gaps (`422`) by default, and run with zero network calls even when Terminal is offline.
+- **Safe Deep-Links**: Return URLs are restricted to allowlisted app-relative paths; Terminal deep-links require `http:` / `https:` origins and epoch-second timestamps.
+- **Live Trading Disabled**: No real broker order execution exists in StratLab Pro (`liveTradingEnabled: false`).

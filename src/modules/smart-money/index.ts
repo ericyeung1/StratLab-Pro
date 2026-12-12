@@ -7,6 +7,7 @@
  */
 export * from './types.ts';
 export * from './utils.ts';
+export * from './signals.ts';
 export {
   DEFAULT_SMART_MONEY_COINS,
   MEMECOIN_PERP_COINS,
@@ -30,4 +31,7 @@ export {
   runWalletCopyReplayBacktest,
 } from './backtester.ts';
 export * from './storage.ts';
+export * from './collectorControl.ts';
 export * from './expressRouter.ts';
+export * from './terminalReadRouter.ts';
+export * from './transfer.ts';

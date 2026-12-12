@@ -24,6 +24,7 @@ import {
   fmtQty,
   fmtSignedCurrency,
 } from '../lib/api';
+import { getDefaultResearchEndDate } from '../lib/researchRouting';
 import { MultiSymbolSelector } from '../components/SymbolSelector';
 import { hasAnyCryptoSymbol, roundPrice } from '../quant/cryptoUtils';
 import type { BacktestResult, BacktestTrade, BreakdownBucket } from '../quant/types';
@@ -92,17 +93,26 @@ function TradeCandlestickShape(props: any) {
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-export function BacktestPage({ initialRunId }: { initialRunId?: number | null }) {
+export function BacktestPage({
+  initialRunId,
+  terminalWebUrl: _terminalWebUrl,
+  onSelectRun,
+}: {
+  initialRunId?: number | null;
+  terminalWebUrl?: string | null;
+  onSelectRun?: (runId: number | null) => void;
+}) {
   const qc = useQueryClient();
   const [strategyId, setStrategyId] = useState<number>(1);
   const [selectedSymbols, setSelectedSymbols] = useState<string[]>(['SOXL', 'QQQ']);
   const [startDate, setStartDate] = useState('2021-01-04');
-  const [endDate, setEndDate] = useState('2026-11-30');
+  const [endDate, setEndDate] = useState(() => getDefaultResearchEndDate());
   const [initialCapital, setInitialCapital] = useState(25000);
   const [commission, setCommission] = useState(0.005);
   const [commissionBps, setCommissionBps] = useState(10);
   const [slippageBps, setSlippageBps] = useState(5);
   const [sameBarRule, setSameBarRule] = useState<'stop_first' | 'target_first'>('stop_first');
+  const [allowDemoData, setAllowDemoData] = useState(false);
   const hasCryptoSelected = useMemo(() => hasAnyCryptoSymbol(selectedSymbols), [selectedSymbols]);
   const [activeRunId, setActiveRunId] = useState<number | null>(initialRunId ?? null);
   const [compareRunId, setCompareRunId] = useState<number | null>(null);
@@ -117,6 +127,12 @@ export function BacktestPage({ initialRunId }: { initialRunId?: number | null })
       setTradePage(0);
     }
   }, [initialRunId]);
+
+  useEffect(() => {
+    if (activeRunId != null) {
+      onSelectRun?.(activeRunId);
+    }
+  }, [activeRunId]);
 
   useEffect(() => {
     if (!inspectedTrade) return;
@@ -149,6 +165,9 @@ export function BacktestPage({ initialRunId }: { initialRunId?: number | null })
         endDate: string;
         sameBarResolution: string;
         reproducibilityHash: string;
+        provenanceClass?: string;
+        isDemoRun?: boolean;
+        provenanceWarning?: string;
         result: BacktestResult;
       }>(`/api/backtests/${activeRunId}`),
     enabled: activeRunId !== null,
@@ -210,6 +229,7 @@ export function BacktestPage({ initialRunId }: { initialRunId?: number | null })
           slippageBps,
           sameBarResolution: sameBarRule,
           seed: 42,
+          allowDemoData,
         }),
       }),
     onSuccess: (res) => {
@@ -253,7 +273,8 @@ export function BacktestPage({ initialRunId }: { initialRunId?: number | null })
         t.marketRegime,
       ].join(',')
     );
-    downloadTextFile(`backtest_${detail.id}_trades.csv`, [header, ...rows].join('\n'), 'text/csv;charset=utf-8');
+    const provenanceLine = `# provenance_class=${detail?.provenanceClass || 'UNKNOWN'} is_demo_run=${detail?.isDemoRun ? 1 : 0} reproducibility_hash=${detail?.reproducibilityHash || ''}`;
+    downloadTextFile(`backtest_${detail.id}_trades.csv`, [provenanceLine, header, ...rows].join('\n'), 'text/csv;charset=utf-8');
   };
 
   const exportHtmlReport = () => {
@@ -270,7 +291,7 @@ h1{margin-bottom:4px}table{width:100%;border-collapse:collapse;margin-top:16px}
 th,td{border:1px solid #d1d5db;padding:8px;text-align:left;font-size:13px}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:20px 0}
 .box{border:1px solid #d1d5db;padding:12px;border-radius:6px}</style></head><body>
 <h1>${esc(detail.strategyName)} (v${detail.versionNumber})</h1>
-<p>Symbols: ${esc(detail.symbols.join(', '))} | Window: ${esc(detail.startDate)} to ${esc(detail.endDate)} | Reproducibility Hash: #${esc(detail.reproducibilityHash)} | Same-Bar Rule: ${esc(detail.sameBarResolution)}</p>
+<p>Symbols: ${esc(detail.symbols.join(', '))} | Window: ${esc(detail.startDate)} to ${esc(detail.endDate)} | Provenance: ${esc(detail.provenanceClass || 'UNKNOWN')}${detail.isDemoRun ? ' (DEMO RUN)' : ''} | Reproducibility Hash: #${esc(detail.reproducibilityHash)} | Same-Bar Rule: ${esc(detail.sameBarResolution)}</p>
 <div class="grid">
 <div class="box"><strong>Net P&L</strong><br/>${esc(fmtSignedCurrency(m.netPnl))} (${esc(fmtPct(m.totalReturnPct, 2, true))})</div>
 <div class="box"><strong>CAGR / Sharpe</strong><br/>${esc(fmtPct(m.cagrPct, 2))} / ${m.sharpeRatio.toFixed(2)}</div>
@@ -570,16 +591,48 @@ ${result.trades
             onChange={setSelectedSymbols}
           />
 
-          <button
-            type="submit"
-            disabled={runMutation.isPending}
-            className="h-10 px-5 inline-flex items-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
-          >
-            <Play className="w-3.5 h-3.5" />
-            <span>{runMutation.isPending ? 'Running Simulation...' : 'Run Deterministic Backtest'}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={allowDemoData}
+                onChange={(e) => setAllowDemoData(e.target.checked)}
+                className="rounded border-slate-600 bg-[#0B0F17] text-amber-500"
+              />
+              <span>Demo mode (allow synthetic/quarantined data)</span>
+            </label>
+            <button
+              type="submit"
+              disabled={runMutation.isPending}
+              className="h-10 px-5 inline-flex items-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>{runMutation.isPending ? 'Running Simulation...' : 'Run Deterministic Backtest'}</span>
+            </button>
+          </div>
         </div>
+        {runMutation.isError && (
+          <div className="flex items-start gap-2 p-3 rounded-lg bg-red-950/40 border border-red-800/60 text-xs text-red-200">
+            <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+            <span>{runMutation.error instanceof Error ? runMutation.error.message : 'Backtest failed.'}</span>
+          </div>
+        )}
       </form>
+
+      {detail && (detail.isDemoRun || (detail.provenanceClass && detail.provenanceClass !== 'REAL')) && (
+        <div
+          role="alert"
+          className="flex items-center gap-2.5 p-3.5 rounded-xl bg-amber-950/40 border border-amber-700/60 text-xs text-amber-200"
+        >
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+          <span>
+            <strong>Data Provenance: {detail.provenanceClass || 'UNKNOWN'}</strong>
+            {detail.provenanceWarning
+              ? ` — ${detail.provenanceWarning}`
+              : ' — This run used non-REAL or quarantined data. Import CSV or sync live market data for verified backtests.'}
+          </span>
+        </div>
+      )}
 
       {/* Saved Runs Switcher & Side-by-Side Comparison Selector */}
       {(runsQuery.data?.backtests ?? []).length > 1 && (

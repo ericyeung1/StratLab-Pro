@@ -30,7 +30,7 @@ before(async () => {
     cwd: process.cwd(),
     env: {
       ...process.env,
-      NODE_ENV: 'production',
+      NODE_ENV: 'test',
       LOCAL_NO_AUTH: 'true',
       DATA_DIR: tempDataDir,
       PORT: String(TEST_PORT),
@@ -193,6 +193,7 @@ test('crypto workflow: add custom crypto pair, run fractional BTC backtest, and 
       commissionPerShare: 0,
       commissionBps: 10,
       slippageBps: 10,
+      allowDemoData: true,
     }),
   });
   assert.equal(btRes.status, 201);

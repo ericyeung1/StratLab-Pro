@@ -1,17 +1,22 @@
 {
-  "name": "react-example",
+  "name": "stratlab-pro",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0 <23.0.0"
+  },
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "LOCAL_LOGIN=false tsx server.ts",
     "start": "node server.ts",
+    "worker": "tsx server/jobs/worker.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "tsx --test src/quant/engine.test.ts",
-    "test:api": "node --test scripts/api.test.ts"
+    "test:api": "node --test scripts/api.test.ts",
+    "test:all": "npm test && node --test scripts/s01.auth.test.ts scripts/s02.provenance.test.ts scripts/s03.characterization.test.ts scripts/s04.literoute.test.ts scripts/s05.smartmoney.transfer.test.ts scripts/s06.snapshot.adapter.test.ts scripts/s07.consolidation.test.ts scripts/s08.durable.jobs.test.ts scripts/s09.cleanup.test.ts scripts/api.contract.test.ts && npm run test:api"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
@@ -37,7 +42,6 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2",

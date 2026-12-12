@@ -20,6 +20,7 @@ import {
   Upload,
   AlertTriangle,
   CheckCircle2,
+  ExternalLink,
 } from 'lucide-react';
 import {
   apiFetch,
@@ -28,6 +29,7 @@ import {
   fmtCompactVol,
   fmtPrice,
 } from '../lib/api';
+import { buildTerminalWorkspaceUrl, getConfiguredTerminalWebUrl } from '../lib/researchRouting';
 import { SingleSymbolPicker } from '../components/SymbolSelector';
 import { POPULAR_SYMBOL_CATALOG } from '../lib/symbolCatalog';
 import { isCryptoSymbol, roundPrice } from '../quant/cryptoUtils';
@@ -46,6 +48,10 @@ interface SymbolRow {
   warnings: string[];
   last_updated: string | null;
   provider: string | null;
+  provenance_class?: string | null;
+  is_quarantined?: number | boolean | null;
+  retrieved_at?: string | null;
+  content_digest?: string | null;
   rs_rating?: number | null;
   rel_63d_pct?: number | null;
   earnings_date?: string | null;
@@ -113,18 +119,37 @@ const ADJUSTMENTS: Array<{ id: AdjustmentType; label: string }> = [
   { id: 'unadjusted', label: 'Unadjusted Raw' },
 ];
 
-export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
+export function MarketDataPage({
+  initialSymbol,
+  terminalWebUrl,
+  onSelectSymbol,
+}: {
+  initialSymbol?: string;
+  terminalWebUrl?: string | null;
+  onSelectSymbol?: (symbol: string) => void;
+}) {
   const qc = useQueryClient();
   const [selectedSymbol, setSelectedSymbol] = useState(initialSymbol || 'SOXL');
   const [timeframe, setTimeframe] = useState<Timeframe>('1d');
   const [adjustment, setAdjustment] = useState<AdjustmentType>('forward');
   const [barLimit, setBarLimit] = useState(140);
 
+  const terminalReplayUrl = buildTerminalWorkspaceUrl(getConfiguredTerminalWebUrl(terminalWebUrl), {
+    instrumentId: selectedSymbol,
+    tf: timeframe,
+    view: 'replay',
+    returnTo: `/research/datasets/${encodeURIComponent(selectedSymbol)}`,
+  });
+
   useEffect(() => {
     if (initialSymbol) {
       setSelectedSymbol(initialSymbol.toUpperCase());
     }
   }, [initialSymbol]);
+
+  useEffect(() => {
+    onSelectSymbol?.(selectedSymbol);
+  }, [selectedSymbol]);
 
   // Overlays
   const [showEma9, setShowEma9] = useState(true);
@@ -158,7 +183,13 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
     queryFn: () =>
       apiFetch<{
         symbol: string;
-        dataset?: { provider?: string | null } | null;
+        dataset?: {
+          provider?: string | null;
+          provenance_class?: string | null;
+          is_quarantined?: number | boolean | null;
+          retrieved_at?: string | null;
+          content_digest?: string | null;
+        } | null;
         quality: DataQualityReport;
         corporateActions: Array<{ id: number; action_date: string; action_type: string; ratio: number; notes: string }>;
         candles: CandleRow[];
@@ -308,7 +339,11 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
   const symbols = symbolsQuery.data?.symbols ?? [];
   const selectedMeta = symbols.find((s) => s.symbol === selectedSymbol) ?? null;
   const selectedIsCrypto = selectedMeta?.asset_class === 'Crypto' || isCryptoSymbol(selectedSymbol);
-  const activeSource = classifyDataSource(candlesQuery.data?.dataset?.provider ?? selectedMeta?.provider);
+  const activeSource = classifyDataSource(
+    candlesQuery.data?.dataset?.provider ?? selectedMeta?.provider,
+    candlesQuery.data?.dataset?.provenance_class ?? selectedMeta?.provenance_class,
+    candlesQuery.data?.dataset?.is_quarantined ?? selectedMeta?.is_quarantined
+  );
   const quality = candlesQuery.data?.quality;
   const latestBar = chartData[chartData.length - 1];
 
@@ -324,14 +359,25 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-50">
-            Market Data & Charts
+            Research Datasets &amp; Coverage
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Manage Moomoo / Yahoo / CSV historical cache, validate OHLCV integrity, and inspect technical overlays.
+            Inspect frozen OHLCV provenance, coverage gaps, and research indicators. Interactive live replay opens in Terminal.
           </p>
         </div>
 
         <div className="flex flex-wrap lg:flex-nowrap items-center gap-2 shrink-0">
+          {terminalReplayUrl && (
+            <a
+              href={terminalReplayUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-medium whitespace-nowrap"
+            >
+              <span>Open in Terminal Replay</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
           {selectedIsCrypto ? (
             <button
               type="button"
@@ -536,6 +582,19 @@ export function MarketDataPage({ initialSymbol }: { initialSymbol?: string }) {
                       <p className="text-xs text-slate-400 truncate">{s.name}</p>
                       <p className="text-[11px] font-mono tabular-nums text-slate-500 mt-0.5 truncate">
                         {(s.bar_count ?? 0).toLocaleString()} bars · {s.asset_class}
+                        {s.provenance_class ? (
+                          <span
+                            className={
+                              s.provenance_class === 'REAL' && !s.is_quarantined
+                                ? ' text-emerald-400'
+                                : s.provenance_class === 'UNKNOWN'
+                                  ? ' text-rose-400'
+                                  : ' text-amber-400'
+                            }
+                          >
+                            {' '}· {s.provenance_class}
+                          </span>
+                        ) : null}
                         {s.earnings_date ? (
                           <span
                             className={

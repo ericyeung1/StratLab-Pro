@@ -9,6 +9,7 @@ import type {
   DetectedLiveSignal,
   SavedLiveSignal,
   SmartMoneyHistoryPoint,
+  SmartMoneyHistoryRecord,
   SmartMoneyStorageAdapter,
   UpdateWalletInput,
   WalletChain,
@@ -16,6 +17,7 @@ import type {
   WatchedWalletRecord,
 } from './types.ts';
 import { buildExplorerUrl } from './services.ts';
+import type { CollectorStateStore, PersistedCollectorState } from './collectorControl.ts';
 
 export const DEFAULT_SEED_WALLETS: CreateWalletInput[] = [
   {
@@ -92,7 +94,7 @@ export class InMemorySmartMoneyStorage implements SmartMoneyStorageAdapter {
   private nextSignalId = 1;
   private wallets: WatchedWalletRecord[] = [];
   private signals = new Map<string, SavedLiveSignal>();
-  private history = new Map<string, Map<string, SmartMoneyHistoryPoint>>();
+  private history = new Map<string, Map<string, SmartMoneyHistoryRecord>>();
 
   constructor(seedDefaults = true) {
     if (seedDefaults) {
@@ -117,6 +119,7 @@ export class InMemorySmartMoneyStorage implements SmartMoneyStorageAdapter {
     if (dup) {
       throw new Error('UNIQUE constraint failed: wallet address already exists for that chain.');
     }
+    const nowIso = new Date().toISOString();
     const rec: WatchedWalletRecord = {
       id: this.nextWalletId++,
       label: input.label,
@@ -134,6 +137,9 @@ export class InMemorySmartMoneyStorage implements SmartMoneyStorageAdapter {
       provider: '',
       lastCheckedAt: null,
       explorerUrl: buildExplorerUrl(input.chain, input.address),
+      availableAt: nowIso,
+      revision: 1,
+      ownerUserId: input.ownerUserId ?? null,
     };
     this.wallets.push(rec);
     return rec;
@@ -145,6 +151,8 @@ export class InMemorySmartMoneyStorage implements SmartMoneyStorageAdapter {
     if (input.label !== undefined) w.label = input.label;
     if (input.category !== undefined) w.category = input.category;
     if (input.notes !== undefined) w.notes = input.notes;
+    w.revision = (w.revision ?? 1) + 1;
+    w.availableAt = new Date().toISOString();
     return { ...w };
   }
 
@@ -167,6 +175,8 @@ export class InMemorySmartMoneyStorage implements SmartMoneyStorageAdapter {
     w.netFlowLabel = snap.netFlowLabel;
     w.provider = snap.provider;
     w.lastCheckedAt = snap.checkedAt;
+    w.availableAt = new Date().toISOString();
+    w.revision = (w.revision ?? 1) + 1;
     return { ...w };
   }
 
@@ -177,11 +187,15 @@ export class InMemorySmartMoneyStorage implements SmartMoneyStorageAdapter {
   }
 
   upsertSignals(incoming: DetectedLiveSignal[]): SavedLiveSignal[] {
+    const nowIso = new Date().toISOString();
     for (const s of incoming) {
       const existing = this.signals.get(s.signalKey);
       this.signals.set(s.signalKey, {
         ...s,
         id: existing ? existing.id : this.nextSignalId++,
+        availableAt: s.availableAt ?? nowIso,
+        revision: existing ? (existing.revision ?? 1) + 1 : s.revision ?? 1,
+        ownerUserId: s.ownerUserId ?? existing?.ownerUserId ?? null,
       });
     }
     return this.listSignals(40);
@@ -190,15 +204,35 @@ export class InMemorySmartMoneyStorage implements SmartMoneyStorageAdapter {
   loadHistory(symbol: string): SmartMoneyHistoryPoint[] {
     const map = this.history.get(symbol.toUpperCase());
     if (!map) return [];
-    return Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
+    return Array.from(map.values())
+      .sort((a, b) => a.date.localeCompare(b.date))
+      .map(({ symbol: _s, source: _src, ...pt }) => pt);
   }
 
-  upsertHistory(symbol: string, points: SmartMoneyHistoryPoint[]): void {
+  listAllHistory(symbol?: string, limit = 500): SmartMoneyHistoryRecord[] {
+    const all: SmartMoneyHistoryRecord[] = [];
+    if (symbol) {
+      const map = this.history.get(symbol.toUpperCase());
+      if (map) all.push(...map.values());
+    } else {
+      for (const map of this.history.values()) {
+        all.push(...map.values());
+      }
+    }
+    return all
+      .sort((a, b) => a.symbol.localeCompare(b.symbol) || a.date.localeCompare(b.date))
+      .slice(0, limit);
+  }
+
+  upsertHistory(symbol: string, points: SmartMoneyHistoryPoint[], sourceLabel = 'live_sync'): void {
     const key = symbol.toUpperCase();
-    const map = this.history.get(key) ?? new Map<string, SmartMoneyHistoryPoint>();
+    const map = this.history.get(key) ?? new Map<string, SmartMoneyHistoryRecord>();
+    const nowIso = new Date().toISOString();
     for (const pt of points) {
       const prev = map.get(pt.date);
       map.set(pt.date, {
+        symbol: key,
+        source: sourceLabel,
         date: pt.date,
         fundingAprPct: pt.fundingAprPct ?? prev?.fundingAprPct ?? null,
         topTraderLs: pt.topTraderLs ?? prev?.topTraderLs ?? null,
@@ -206,6 +240,9 @@ export class InMemorySmartMoneyStorage implements SmartMoneyStorageAdapter {
         takerBuyPct: pt.takerBuyPct ?? prev?.takerBuyPct ?? null,
         stablecoinSupplyUsd: pt.stablecoinSupplyUsd ?? prev?.stablecoinSupplyUsd ?? null,
         stablecoin7dFlowUsd: pt.stablecoin7dFlowUsd ?? prev?.stablecoin7dFlowUsd ?? null,
+        availableAt: pt.availableAt ?? nowIso,
+        revision: prev ? (prev.revision ?? 1) + 1 : pt.revision ?? 1,
+        ownerUserId: pt.ownerUserId ?? prev?.ownerUserId ?? null,
       });
     }
     this.history.set(key, map);
@@ -217,12 +254,100 @@ export class InMemorySmartMoneyStorage implements SmartMoneyStorageAdapter {
  * require better-sqlite3 as a hard import when moving to PostgreSQL/MongoDB.
  */
 export interface SqliteLikeDatabase {
+  exec(sql: string): unknown;
   prepare(sql: string): {
     all(...params: unknown[]): unknown[];
     get(...params: unknown[]): unknown;
     run(...params: unknown[]): { changes: number; lastInsertRowid: number | bigint };
   };
   transaction<T>(fn: () => T): () => T;
+}
+
+const TRANSFER_TABLES = [
+  'smart_money_wallets',
+  'smart_money_signals',
+  'smart_money_history',
+] as const;
+
+/**
+ * Stage S05 additive schema migration for Smart Money tables.
+ * Adds `available_at` (nullable TEXT), `revision` (INTEGER NOT NULL DEFAULT 1),
+ * and `owner_user_id` (nullable INTEGER).
+ *
+ * CRITICAL INVARIANT: Legacy rows keep `available_at = NULL` and `owner_user_id = NULL`.
+ * Historical availability timestamps are NEVER invented from event/migration times.
+ */
+export function ensureSmartMoneyTransferSchema(db: SqliteLikeDatabase): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS smart_money_wallets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      label TEXT NOT NULL,
+      chain TEXT NOT NULL,
+      address TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'Whale',
+      notes TEXT NOT NULL DEFAULT '',
+      last_native_balance REAL,
+      prev_native_balance REAL,
+      last_usd_value REAL,
+      prev_usd_value REAL,
+      hyperliquid_equity_usd REAL,
+      open_perp_count INTEGER NOT NULL DEFAULT 0,
+      net_flow_label TEXT NOT NULL DEFAULT 'Unchecked',
+      provider TEXT NOT NULL DEFAULT '',
+      last_checked_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(chain, address)
+    );
+    CREATE INDEX IF NOT EXISTS idx_smart_wallets_chain ON smart_money_wallets(chain);
+
+    CREATE TABLE IF NOT EXISTS smart_money_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      symbol TEXT NOT NULL,
+      date TEXT NOT NULL,
+      funding_apr_pct REAL,
+      top_trader_ls REAL,
+      crowd_ls REAL,
+      taker_buy_pct REAL,
+      stablecoin_supply_usd REAL,
+      stablecoin_7d_flow_usd REAL,
+      source TEXT NOT NULL DEFAULT 'live_sync',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(symbol, date)
+    );
+    CREATE INDEX IF NOT EXISTS idx_smart_history_sym_date ON smart_money_history(symbol, date);
+
+    CREATE TABLE IF NOT EXISTS smart_money_signals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      signal_key TEXT NOT NULL UNIQUE,
+      chain TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      wallet_id INTEGER,
+      wallet_label TEXT NOT NULL,
+      action TEXT NOT NULL,
+      direction TEXT NOT NULL DEFAULT 'long',
+      notional_usd REAL NOT NULL DEFAULT 0,
+      reference_price REAL NOT NULL DEFAULT 0,
+      confidence_score INTEGER NOT NULL DEFAULT 50,
+      rationale TEXT NOT NULL DEFAULT '',
+      tx_hash TEXT NOT NULL DEFAULT '',
+      detected_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  for (const table of TRANSFER_TABLES) {
+    const info = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!Array.isArray(info) || info.length === 0) continue;
+    const cols = new Set(info.map((c) => c.name));
+    if (!cols.has('available_at')) {
+      db.prepare(`ALTER TABLE ${table} ADD COLUMN available_at TEXT`).run();
+    }
+    if (!cols.has('revision')) {
+      db.prepare(`ALTER TABLE ${table} ADD COLUMN revision INTEGER NOT NULL DEFAULT 1`).run();
+    }
+    if (!cols.has('owner_user_id')) {
+      db.prepare(`ALTER TABLE ${table} ADD COLUMN owner_user_id INTEGER`).run();
+    }
+  }
 }
 
 function serializeSqliteWalletRow(row: any): WatchedWalletRecord {
@@ -244,6 +369,9 @@ function serializeSqliteWalletRow(row: any): WatchedWalletRecord {
     provider: String(row.provider || ''),
     lastCheckedAt: row.last_checked_at || null,
     explorerUrl: buildExplorerUrl(chain, String(row.address)),
+    availableAt: row.available_at ?? null,
+    revision: row.revision !== undefined && row.revision !== null ? Number(row.revision) : 1,
+    ownerUserId: row.owner_user_id ?? null,
   };
 }
 
@@ -263,10 +391,15 @@ function serializeSqliteSignalRow(r: any): SavedLiveSignal {
     rationale: String(r.rationale || ''),
     txHash: String(r.tx_hash || ''),
     detectedAt: String(r.detected_at || ''),
+    availableAt: r.available_at ?? null,
+    revision: r.revision !== undefined && r.revision !== null ? Number(r.revision) : 1,
+    ownerUserId: r.owner_user_id ?? null,
   };
 }
 
 export function createSqliteSmartMoneyStorage(db: SqliteLikeDatabase): SmartMoneyStorageAdapter {
+  ensureSmartMoneyTransferSchema(db);
+
   return {
     listWallets(): WatchedWalletRecord[] {
       const rows = db
@@ -281,12 +414,21 @@ export function createSqliteSmartMoneyStorage(db: SqliteLikeDatabase): SmartMone
     },
 
     createWallet(input: CreateWalletInput): WatchedWalletRecord {
+      const nowIso = new Date().toISOString();
       const ins = db
         .prepare(
-          `INSERT INTO smart_money_wallets (label, chain, address, category, notes)
-           VALUES (?, ?, ?, ?, ?)`
+          `INSERT INTO smart_money_wallets (label, chain, address, category, notes, available_at, revision, owner_user_id)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
         )
-        .run(input.label, input.chain, input.address, input.category, input.notes);
+        .run(
+          input.label,
+          input.chain,
+          input.address,
+          input.category,
+          input.notes,
+          nowIso,
+          input.ownerUserId ?? null
+        );
       const id = Number(ins.lastInsertRowid);
       const row = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(id) as any;
       return serializeSqliteWalletRow(row);
@@ -295,9 +437,18 @@ export function createSqliteSmartMoneyStorage(db: SqliteLikeDatabase): SmartMone
     updateWallet(id: number, input: UpdateWalletInput): WatchedWalletRecord | null {
       const existing = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(id) as any;
       if (!existing) return null;
+      const nowIso = new Date().toISOString();
       db.prepare(
-        `UPDATE smart_money_wallets SET label = ?, category = ?, notes = ? WHERE id = ?`
-      ).run(input.label ?? existing.label, input.category ?? existing.category, input.notes ?? existing.notes, id);
+        `UPDATE smart_money_wallets
+         SET label = ?, category = ?, notes = ?, available_at = ?, revision = COALESCE(revision, 1) + 1
+         WHERE id = ?`
+      ).run(
+        input.label ?? existing.label,
+        input.category ?? existing.category,
+        input.notes ?? existing.notes,
+        nowIso,
+        id
+      );
       const updated = db.prepare(`SELECT * FROM smart_money_wallets WHERE id = ?`).get(id) as any;
       return updated ? serializeSqliteWalletRow(updated) : null;
     },
@@ -318,6 +469,7 @@ export function createSqliteSmartMoneyStorage(db: SqliteLikeDatabase): SmartMone
         existing.last_usd_value !== null && existing.last_usd_value !== undefined
           ? existing.last_usd_value
           : snap.usdValue;
+      const nowIso = new Date().toISOString();
 
       db.prepare(
         `UPDATE smart_money_wallets
@@ -329,7 +481,9 @@ export function createSqliteSmartMoneyStorage(db: SqliteLikeDatabase): SmartMone
              open_perp_count = ?,
              net_flow_label = ?,
              provider = ?,
-             last_checked_at = ?
+             last_checked_at = ?,
+             available_at = ?,
+             revision = COALESCE(revision, 1) + 1
          WHERE id = ?`
       ).run(
         prevNative,
@@ -341,6 +495,7 @@ export function createSqliteSmartMoneyStorage(db: SqliteLikeDatabase): SmartMone
         snap.netFlowLabel,
         snap.provider,
         snap.checkedAt,
+        nowIso,
         id
       );
 
@@ -356,17 +511,21 @@ export function createSqliteSmartMoneyStorage(db: SqliteLikeDatabase): SmartMone
     },
 
     upsertSignals(signals: DetectedLiveSignal[]): SavedLiveSignal[] {
+      const nowIso = new Date().toISOString();
       const upsert = db.prepare(`
         INSERT INTO smart_money_signals (
           signal_key, chain, symbol, wallet_id, wallet_label, action, direction,
-          notional_usd, reference_price, confidence_score, rationale, tx_hash, detected_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          notional_usd, reference_price, confidence_score, rationale, tx_hash, detected_at,
+          available_at, revision, owner_user_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
         ON CONFLICT(signal_key) DO UPDATE SET
           notional_usd = excluded.notional_usd,
           reference_price = excluded.reference_price,
           confidence_score = excluded.confidence_score,
           rationale = excluded.rationale,
-          detected_at = excluded.detected_at
+          detected_at = excluded.detected_at,
+          available_at = excluded.available_at,
+          revision = COALESCE(smart_money_signals.revision, 1) + 1
       `);
       const tx = db.transaction(() => {
         for (const s of signals) {
@@ -383,7 +542,9 @@ export function createSqliteSmartMoneyStorage(db: SqliteLikeDatabase): SmartMone
             s.confidenceScore,
             s.rationale,
             s.txHash,
-            s.detectedAt
+            s.detectedAt,
+            s.availableAt ?? nowIso,
+            s.ownerUserId ?? null
           );
         }
       });
@@ -394,7 +555,8 @@ export function createSqliteSmartMoneyStorage(db: SqliteLikeDatabase): SmartMone
     loadHistory(symbol: string): SmartMoneyHistoryPoint[] {
       const rows = db
         .prepare(
-          `SELECT date, funding_apr_pct, top_trader_ls, crowd_ls, taker_buy_pct, stablecoin_supply_usd, stablecoin_7d_flow_usd
+          `SELECT date, funding_apr_pct, top_trader_ls, crowd_ls, taker_buy_pct,
+                  stablecoin_supply_usd, stablecoin_7d_flow_usd, available_at, revision, owner_user_id
            FROM smart_money_history WHERE symbol = ? ORDER BY date ASC`
         )
         .all(symbol.toUpperCase()) as any[];
@@ -406,15 +568,52 @@ export function createSqliteSmartMoneyStorage(db: SqliteLikeDatabase): SmartMone
         takerBuyPct: r.taker_buy_pct ?? null,
         stablecoinSupplyUsd: r.stablecoin_supply_usd ?? null,
         stablecoin7dFlowUsd: r.stablecoin_7d_flow_usd ?? null,
+        availableAt: r.available_at ?? null,
+        revision: r.revision !== undefined && r.revision !== null ? Number(r.revision) : 1,
+        ownerUserId: r.owner_user_id ?? null,
+      }));
+    },
+
+    listAllHistory(symbol?: string, limit = 500): SmartMoneyHistoryRecord[] {
+      const rows = symbol
+        ? (db
+            .prepare(
+              `SELECT symbol, date, funding_apr_pct, top_trader_ls, crowd_ls, taker_buy_pct,
+                      stablecoin_supply_usd, stablecoin_7d_flow_usd, source, available_at, revision, owner_user_id
+               FROM smart_money_history WHERE symbol = ? ORDER BY date ASC LIMIT ?`
+            )
+            .all(symbol.toUpperCase(), limit) as any[])
+        : (db
+            .prepare(
+              `SELECT symbol, date, funding_apr_pct, top_trader_ls, crowd_ls, taker_buy_pct,
+                      stablecoin_supply_usd, stablecoin_7d_flow_usd, source, available_at, revision, owner_user_id
+               FROM smart_money_history ORDER BY symbol ASC, date ASC LIMIT ?`
+            )
+            .all(limit) as any[]);
+      return rows.map((r) => ({
+        symbol: String(r.symbol),
+        source: String(r.source || ''),
+        date: String(r.date),
+        fundingAprPct: r.funding_apr_pct ?? null,
+        topTraderLs: r.top_trader_ls ?? null,
+        crowdLs: r.crowd_ls ?? null,
+        takerBuyPct: r.taker_buy_pct ?? null,
+        stablecoinSupplyUsd: r.stablecoin_supply_usd ?? null,
+        stablecoin7dFlowUsd: r.stablecoin_7d_flow_usd ?? null,
+        availableAt: r.available_at ?? null,
+        revision: r.revision !== undefined && r.revision !== null ? Number(r.revision) : 1,
+        ownerUserId: r.owner_user_id ?? null,
       }));
     },
 
     upsertHistory(symbol: string, points: SmartMoneyHistoryPoint[], sourceLabel: string): void {
+      const nowIso = new Date().toISOString();
       const upsert = db.prepare(`
         INSERT INTO smart_money_history (
           symbol, date, funding_apr_pct, top_trader_ls, crowd_ls, taker_buy_pct,
-          stablecoin_supply_usd, stablecoin_7d_flow_usd, source, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+          stablecoin_supply_usd, stablecoin_7d_flow_usd, source, updated_at,
+          available_at, revision, owner_user_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, 1, ?)
         ON CONFLICT(symbol, date) DO UPDATE SET
           funding_apr_pct = COALESCE(excluded.funding_apr_pct, smart_money_history.funding_apr_pct),
           top_trader_ls = COALESCE(excluded.top_trader_ls, smart_money_history.top_trader_ls),
@@ -423,7 +622,9 @@ export function createSqliteSmartMoneyStorage(db: SqliteLikeDatabase): SmartMone
           stablecoin_supply_usd = COALESCE(excluded.stablecoin_supply_usd, smart_money_history.stablecoin_supply_usd),
           stablecoin_7d_flow_usd = COALESCE(excluded.stablecoin_7d_flow_usd, smart_money_history.stablecoin_7d_flow_usd),
           source = excluded.source,
-          updated_at = datetime('now')
+          updated_at = datetime('now'),
+          available_at = excluded.available_at,
+          revision = COALESCE(smart_money_history.revision, 1) + 1
       `);
       const tx = db.transaction(() => {
         for (const pt of points) {
@@ -436,7 +637,9 @@ export function createSqliteSmartMoneyStorage(db: SqliteLikeDatabase): SmartMone
             pt.takerBuyPct,
             pt.stablecoinSupplyUsd,
             pt.stablecoin7dFlowUsd,
-            sourceLabel
+            sourceLabel,
+            pt.availableAt ?? nowIso,
+            pt.ownerUserId ?? null
           );
         }
       });
@@ -444,3 +647,74 @@ export function createSqliteSmartMoneyStorage(db: SqliteLikeDatabase): SmartMone
     },
   };
 }
+
+/**
+ * Durable SQLite-backed persistence for the Stage S06 Smart Money cutover & read-only fence.
+ * Survives server restarts so post-cutover operational tables stay read-only until explicit rollback.
+ */
+export function createSqliteCollectorStateStore(db: SqliteLikeDatabase): CollectorStateStore {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS smart_money_cutover_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      collector_state TEXT NOT NULL DEFAULT 'running',
+      read_only INTEGER NOT NULL DEFAULT 0,
+      writer_owner TEXT NOT NULL DEFAULT 'stratlab',
+      checkpoint_digest TEXT,
+      checkpoint_at TEXT,
+      stopped_at TEXT,
+      stop_reason TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  return {
+    load(): PersistedCollectorState | null {
+      const row = db
+        .prepare(
+          `SELECT collector_state, read_only, writer_owner, checkpoint_digest, checkpoint_at, stopped_at, stop_reason
+           FROM smart_money_cutover_state WHERE id = 1`
+        )
+        .get() as any;
+      if (!row) return null;
+      return {
+        state:
+          row.collector_state === 'stopped' || row.collector_state === 'draining'
+            ? row.collector_state
+            : 'running',
+        readOnly: Boolean(row.read_only),
+        writerOwner: row.writer_owner === 'terminal' ? 'terminal' : 'stratlab',
+        checkpointDigest: row.checkpoint_digest ?? null,
+        checkpointAt: row.checkpoint_at ?? null,
+        stoppedAt: row.stopped_at ?? null,
+        stopReason: row.stop_reason ?? null,
+      };
+    },
+
+    save(state: PersistedCollectorState): void {
+      db.prepare(
+        `INSERT INTO smart_money_cutover_state (
+          id, collector_state, read_only, writer_owner, checkpoint_digest,
+          checkpoint_at, stopped_at, stop_reason, updated_at
+        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+          collector_state = excluded.collector_state,
+          read_only = excluded.read_only,
+          writer_owner = excluded.writer_owner,
+          checkpoint_digest = excluded.checkpoint_digest,
+          checkpoint_at = excluded.checkpoint_at,
+          stopped_at = excluded.stopped_at,
+          stop_reason = excluded.stop_reason,
+          updated_at = datetime('now')`
+      ).run(
+        state.state,
+        state.readOnly ? 1 : 0,
+        state.writerOwner,
+        state.checkpointDigest,
+        state.checkpointAt,
+        state.stoppedAt,
+        state.stopReason
+      );
+    },
+  };
+}
+

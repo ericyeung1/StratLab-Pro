@@ -1,11 +1,18 @@
-import React, { Suspense, lazy, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AppShell, NAV_ITEMS, type PageId } from './components/AppShell';
 import { AIAssistantDrawer, AIAssistantPanel, type AIWorkspaceContext } from './components/AIAssistantDrawer';
+import { AuthGate, type AuthUser } from './components/AuthGate';
 import { CommandPalette } from './components/CommandPalette';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { HelpDrawer, GuidedTourOverlay } from './components/HelpCenter';
+import { apiFetch, setSessionToken, setUnauthorizedHandler } from './lib/api';
 import { GUIDED_TOUR_STEPS } from './lib/helpContent';
+import {
+  buildWorkspaceUrl,
+  getConfiguredTerminalWebUrl,
+  parseWorkspaceUrl,
+} from './lib/researchRouting';
 import { DashboardPage } from './pages/DashboardPage';
 
 const ScannerPage = lazy(() => import('./pages/ScannerPage').then((m) => ({ default: m.ScannerPage })));
@@ -43,23 +50,79 @@ const queryClient = new QueryClient({
   },
 });
 
-function MainApp() {
-  const [activePage, setActivePage] = useState<PageId>('dashboard');
+function readInitialRoute() {
+  if (typeof window === 'undefined') {
+    return parseWorkspaceUrl('/research', '', '');
+  }
+  return parseWorkspaceUrl(window.location.pathname, window.location.search, window.location.hash);
+}
+
+function MainApp({ terminalWebUrl }: { terminalWebUrl: string | null }) {
+  const initialRoute = useRef(readInitialRoute()).current;
+
+  const [activePage, setActivePage] = useState<PageId>(initialRoute.page);
   const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [helpDrawerOpen, setHelpDrawerOpen] = useState(false);
   const [tourStepIndex, setTourStepIndex] = useState<number | null>(null);
 
-  // Cross-workspace deep-link state
-  const [selectedSymbol, setSelectedSymbol] = useState<string>('SOXL');
-  const [selectedStrategyId, setSelectedStrategyId] = useState<number | null>(null);
-  const [selectedBacktestId, setSelectedBacktestId] = useState<number | null>(null);
-  const [scannerTab, setScannerTab] = useState<'scanner' | 'blotter' | 'correlation'>('scanner');
+  // Cross-workspace deep-link state persisted in URL routing (Stage S07)
+  const [selectedSymbol, setSelectedSymbol] = useState<string>(initialRoute.symbol || 'SOXL');
+  const [selectedStrategyId, setSelectedStrategyId] = useState<number | null>(initialRoute.strategyId);
+  const [selectedBacktestId, setSelectedBacktestId] = useState<number | null>(initialRoute.backtestId);
+  const [selectedSnapshotId, setSelectedSnapshotId] = useState<number | null>(initialRoute.snapshotId);
+  const [scannerTab, setScannerTab] = useState<'scanner' | 'blotter' | 'correlation'>(
+    initialRoute.scannerTab || 'blotter'
+  );
+  const isPoppingRef = useRef(false);
+
+  // Sync browser URL on navigation / ID selection while preserving refresh & back/forward semantics
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (isPoppingRef.current) {
+      isPoppingRef.current = false;
+      return;
+    }
+    const nextUrl = buildWorkspaceUrl({
+      page: activePage,
+      strategyId: selectedStrategyId,
+      backtestId: selectedBacktestId,
+      symbol: selectedSymbol,
+      snapshotId: selectedSnapshotId,
+      scannerTab,
+    });
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    if (currentUrl !== nextUrl) {
+      const replaceInitial = window.location.pathname === '/' || window.location.hash.startsWith('#/');
+      if (replaceInitial) {
+        window.history.replaceState(null, '', nextUrl);
+      } else {
+        window.history.pushState(null, '', nextUrl);
+      }
+    }
+  }, [activePage, selectedStrategyId, selectedBacktestId, selectedSymbol, selectedSnapshotId, scannerTab]);
+
+  // Restore workspace context on browser Back / Forward
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      isPoppingRef.current = true;
+      const parsed = parseWorkspaceUrl(window.location.pathname, window.location.search, window.location.hash);
+      setActivePage(parsed.page);
+      if (parsed.symbol) setSelectedSymbol(parsed.symbol);
+      setSelectedStrategyId(parsed.strategyId);
+      setSelectedBacktestId(parsed.backtestId);
+      setSelectedSnapshotId(parsed.snapshotId);
+      setScannerTab(parsed.scannerTab);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const goToTourStep = (nextIdx: number) => {
     const clamped = Math.max(0, Math.min(GUIDED_TOUR_STEPS.length - 1, nextIdx));
     const step = GUIDED_TOUR_STEPS[clamped];
-    if (step.page === 'scanner') setScannerTab('scanner');
+    if (step.page === 'scanner') setScannerTab('blotter');
     setActivePage(step.page);
     setTourStepIndex(clamped);
   };
@@ -125,7 +188,7 @@ function MainApp() {
       <AppShell
         activePage={activePage}
         onNavigate={(p) => {
-          if (p === 'scanner') setScannerTab('scanner');
+          if (p === 'scanner') setScannerTab('blotter');
           setActivePage(p);
         }}
         onOpenAiDrawer={() => setAiDrawerOpen(true)}
@@ -151,22 +214,43 @@ function MainApp() {
             {activePage === 'scanner' && (
               <ScannerPage
                 initialTab={scannerTab}
+                terminalWebUrl={terminalWebUrl}
+                onChangeTab={setScannerTab}
                 onOpenSymbolChart={openSymbolChart}
                 onNavigateJournal={() => setActivePage('journal')}
               />
             )}
             {activePage === 'smart-money' && (
-              <SmartMoneyPage onOpenSymbolChart={openSymbolChart} onOpenBlotter={openPaperBlotter} />
+              <SmartMoneyPage
+                initialSnapshotId={selectedSnapshotId}
+                terminalWebUrl={terminalWebUrl}
+                onSelectSnapshot={setSelectedSnapshotId}
+                onOpenSymbolChart={openSymbolChart}
+                onOpenBlotter={openPaperBlotter}
+              />
             )}
-            {activePage === 'market-data' && <MarketDataPage initialSymbol={selectedSymbol} />}
+            {activePage === 'market-data' && (
+              <MarketDataPage
+                initialSymbol={selectedSymbol}
+                terminalWebUrl={terminalWebUrl}
+                onSelectSymbol={setSelectedSymbol}
+              />
+            )}
             {activePage === 'strategies' && (
               <StrategyLibraryPage
                 initialStrategyId={selectedStrategyId}
+                onSelectStrategy={setSelectedStrategyId}
                 onNavigate={setActivePage}
                 onOpenAiDrawer={() => setAiDrawerOpen(true)}
               />
             )}
-            {activePage === 'backtest' && <BacktestPage initialRunId={selectedBacktestId} />}
+            {activePage === 'backtest' && (
+              <BacktestPage
+                initialRunId={selectedBacktestId}
+                terminalWebUrl={terminalWebUrl}
+                onSelectRun={setSelectedBacktestId}
+              />
+            )}
             {activePage === 'portfolio' && <PortfolioPage />}
             {activePage === 'optimization' && <OptimizationPage />}
             {activePage === 'validation' && <ValidationPage />}
@@ -211,7 +295,7 @@ function MainApp() {
         activePage={activePage}
         onClose={() => setHelpDrawerOpen(false)}
         onNavigate={(p) => {
-          if (p === 'scanner') setScannerTab('scanner');
+          if (p === 'scanner') setScannerTab('blotter');
           setActivePage(p);
         }}
         onStartTour={(startIdx = 0) => goToTourStep(startIdx)}
@@ -228,9 +312,91 @@ function MainApp() {
 }
 
 export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [terminalWebUrl, setTerminalWebUrl] = useState<string | null>(() => getConfiguredTerminalWebUrl());
+  const [authStatus, setAuthStatus] = useState<{
+    hasUsers: boolean;
+    singleUserMode: boolean;
+    localNoAuth: boolean;
+  }>({ hasUsers: false, singleUserMode: true, localNoAuth: false });
+
+  useEffect(() => {
+    let active = true;
+    const checkAuth = async () => {
+      try {
+        const [st, caps] = await Promise.all([
+          apiFetch<{
+            hasUsers: boolean;
+            singleUserMode: boolean;
+            localNoAuth?: boolean;
+          }>('/api/auth/status'),
+          apiFetch<{ terminalWebUrl?: string | null }>('/api/capabilities').catch(() => null),
+        ]);
+        if (!active) return;
+        if (caps?.terminalWebUrl) {
+          setTerminalWebUrl(getConfiguredTerminalWebUrl(caps.terminalWebUrl));
+        }
+        setAuthStatus({
+          hasUsers: Boolean(st.hasUsers),
+          singleUserMode: Boolean(st.singleUserMode),
+          localNoAuth: Boolean(st.localNoAuth),
+        });
+        if (st.localNoAuth) {
+          setAuthUser({ id: 1, username: 'local', role: 'admin' });
+          setAuthReady(true);
+          return;
+        }
+        try {
+          const me = await apiFetch<{ user: AuthUser }>('/api/auth/me');
+          if (!active) return;
+          setAuthUser(me.user);
+        } catch {
+          if (!active) return;
+          setAuthUser(null);
+        }
+      } catch {
+        // Ignore startup network hiccup; AuthGate will retry on submit
+      } finally {
+        if (active) setAuthReady(true);
+      }
+    };
+
+    setUnauthorizedHandler(() => {
+      setSessionToken(null);
+      setAuthUser(null);
+    });
+
+    void checkAuth();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#0B0F17] text-slate-100 flex items-center justify-center p-6">
+        <WorkspaceSkeleton />
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <AuthGate
+        hasUsers={authStatus.hasUsers}
+        singleUserMode={authStatus.singleUserMode}
+        onAuthenticated={(u) => {
+          setAuthUser(u);
+          queryClient.clear();
+        }}
+      />
+    );
+  }
+
   return (
     <QueryClientProvider client={queryClient}>
-      <MainApp />
+      <MainApp terminalWebUrl={terminalWebUrl} />
     </QueryClientProvider>
   );
 }

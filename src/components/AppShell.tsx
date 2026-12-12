@@ -44,9 +44,9 @@ export const NAV_ITEMS: Array<{
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: 'dashboard', label: 'Dashboard', shortLabel: 'Home', icon: LayoutDashboard },
-  { id: 'scanner', label: 'Scanner & Blotter', shortLabel: 'Scan', icon: Radar },
-  { id: 'smart-money', label: 'Smart Money', shortLabel: 'Smart', icon: Waves },
-  { id: 'market-data', label: 'Market Data', shortLabel: 'Data', icon: CandlestickChart },
+  { id: 'scanner', label: 'Blotter & Screen', shortLabel: 'Blotter', icon: Radar },
+  { id: 'smart-money', label: 'Smart Money Lab', shortLabel: 'Smart', icon: Waves },
+  { id: 'market-data', label: 'Datasets & Coverage', shortLabel: 'Data', icon: CandlestickChart },
   { id: 'strategies', label: 'Strategy Library', shortLabel: 'Strategies', icon: FileCode2 },
   { id: 'backtest', label: 'Backtest', shortLabel: 'Backtest', icon: Play },
   { id: 'portfolio', label: 'Portfolio Lab', shortLabel: 'Portfolio', icon: Layers },

@@ -12,6 +12,7 @@ import {
 } from 'recharts';
 import { ShieldCheck, Lock, Unlock, CheckCircle2, XCircle, AlertTriangle } from 'lucide-react';
 import { apiFetch, fmtCurrency, fmtPct, fmtSignedCurrency } from '../lib/api';
+import { getDefaultResearchEndDate } from '../lib/researchRouting';
 import { MultiSymbolSelector } from '../components/SymbolSelector';
 import { hasAnyCryptoSymbol } from '../quant/cryptoUtils';
 import type { ValidationResult } from '../quant/types';
@@ -31,7 +32,7 @@ export function ValidationPage() {
   const [valResult, setValResult] = useState<ValidationResult | null>(null);
   const [gateNotice, setGateNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [startDate, setStartDate] = useState('2020-01-02');
-  const [endDate, setEndDate] = useState('2026-11-30');
+  const [endDate, setEndDate] = useState(() => getDefaultResearchEndDate());
   const [commission, setCommission] = useState(0.005);
   const [commissionBps, setCommissionBps] = useState(10);
   const [slippageBps, setSlippageBps] = useState(5);
@@ -55,13 +56,13 @@ export function ValidationPage() {
       setSlippageBps(isCrypto ? 10 : 5);
       if (activeStrategy.timeframe === '4h') {
         setStartDate('2025-10-01');
-        setEndDate('2026-12-01');
+        setEndDate(getDefaultResearchEndDate());
         setTrainDays(180);
         setTestDays(60);
         setStepDays(45);
       } else {
         setStartDate('2020-01-02');
-        setEndDate('2026-11-30');
+        setEndDate(getDefaultResearchEndDate());
         setTrainDays(540);
         setTestDays(180);
         setStepDays(120);

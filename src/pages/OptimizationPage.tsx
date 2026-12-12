@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Grid3x3, AlertTriangle, Save, CheckCircle2 } from 'lucide-react';
 import { apiFetch, fmtSignedCurrency } from '../lib/api';
+import { getDefaultResearchEndDate } from '../lib/researchRouting';
 import { MultiSymbolSelector } from '../components/SymbolSelector';
 import { hasAnyCryptoSymbol } from '../quant/cryptoUtils';
 import type { OptimizationCell, OptimizationResult } from '../quant/types';
@@ -36,7 +37,7 @@ export function OptimizationPage() {
   const [selectedCell, setSelectedCell] = useState<OptimizationCell | null>(null);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [startDate, setStartDate] = useState('2021-01-04');
-  const [endDate, setEndDate] = useState('2025-11-30');
+  const [endDate, setEndDate] = useState(() => getDefaultResearchEndDate());
   const [commission, setCommission] = useState(0.005);
   const [commissionBps, setCommissionBps] = useState(10);
   const [slippageBps, setSlippageBps] = useState(5);
@@ -58,10 +59,10 @@ export function OptimizationPage() {
       setSlippageBps(isCrypto ? 10 : 5);
       if (activeStrategy.timeframe === '4h') {
         setStartDate('2025-10-01');
-        setEndDate('2026-12-01');
+        setEndDate(getDefaultResearchEndDate());
       } else {
         setStartDate('2021-01-04');
-        setEndDate('2025-11-30');
+        setEndDate(getDefaultResearchEndDate());
       }
     }
   }, [activeStrategy?.id]);

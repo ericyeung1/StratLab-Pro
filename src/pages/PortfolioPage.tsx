@@ -13,6 +13,7 @@ import {
 } from 'recharts';
 import { Layers, Play, CheckCircle2, AlertTriangle, ShieldCheck } from 'lucide-react';
 import { apiFetch, fmtCurrency, fmtPct } from '../lib/api';
+import { getDefaultResearchEndDate } from '../lib/researchRouting';
 import { hasAnyCryptoSymbol, isCryptoUniverse } from '../quant/cryptoUtils';
 import type { PortfolioBlendResult } from '../quant/types';
 
@@ -29,7 +30,7 @@ const COMP_COLORS = ['#38BDF8', '#F59E0B', '#A78BFA', '#FB7185', '#2DD4BF', '#F9
 export function PortfolioPage() {
   const [selectedAllocations, setSelectedAllocations] = useState<Array<{ strategyId: number; weightPct: number }>>([]);
   const [startDate, setStartDate] = useState('2021-01-04');
-  const [endDate, setEndDate] = useState('2026-11-30');
+  const [endDate, setEndDate] = useState(() => getDefaultResearchEndDate());
   const [initialCapital, setInitialCapital] = useState(50000);
   const [commission, setCommission] = useState(0.005);
   const [commissionBps, setCommissionBps] = useState(10);

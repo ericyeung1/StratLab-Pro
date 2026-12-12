@@ -17,7 +17,7 @@ async function startServer(port: number, noAuth: boolean): Promise<TestServer> {
     cwd: process.cwd(),
     env: {
       ...process.env,
-      NODE_ENV: 'production',
+      NODE_ENV: noAuth ? 'test' : 'production',
       LOCAL_NO_AUTH: noAuth ? 'true' : 'false',
       DATA_DIR: dir,
       PORT: String(port),
@@ -105,7 +105,7 @@ test('generated bars are labelled SYNTHETIC, never as a provider', async () => {
   const add = await fetch(`${open!.base}/api/symbols`, {
     method: 'POST',
     headers: json,
-    body: JSON.stringify({ symbol: 'ZZTEST', name: 'Contract Test', asset_class: 'Equity', leverage_factor: 1 }),
+    body: JSON.stringify({ symbol: 'ZZTEST', name: 'Contract Test', asset_class: 'Equity', leverage_factor: 1, demoMode: true }),
   });
   assert.ok(add.status === 200 || add.status === 201);
 
@@ -113,6 +113,7 @@ test('generated bars are labelled SYNTHETIC, never as a provider', async () => {
   const row = list.symbols.find((s: any) => s.symbol === 'ZZTEST');
   assert.ok(row, 'ZZTEST must be listed');
   assert.ok(String(row.provider).startsWith('SYNTHETIC'), `Unexpected provider label: ${row.provider}`);
+  assert.equal(row.provenance_class, 'SYNTHETIC');
 });
 
 test('identical backtest requests produce identical reproducibility hashes', async () => {
@@ -129,6 +130,7 @@ test('identical backtest requests produce identical reproducibility hashes', asy
     commissionPerShare: 0,
     slippageBps: 5,
     seed: 42,
+    allowDemoData: true,
   });
 
   const hashes: string[] = [];

@@ -8,6 +8,7 @@ import { validateOHLCVBars } from '../src/quant/indicators.ts';
 import { generateHistoricalBars } from '../src/quant/marketDataGenerator.ts';
 import { EXAMPLE_STRATEGY_YAMLS, parseAndValidateStrategy } from '../src/quant/strategySchema.ts';
 import type { AdjustmentType, OHLCVBar, Timeframe } from '../src/quant/types.ts';
+import { computeBarsContentDigest, type ProvenanceClass } from './provenance.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), process.env.DATA_DIR || 'data');
 if (!fs.existsSync(DATA_DIR)) {
@@ -418,19 +419,108 @@ export function initializeSchema(): void {
       detected_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_smart_signals_detected ON smart_money_signals(detected_at DESC);
+
+    CREATE TABLE IF NOT EXISTS smart_money_snapshots (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      snapshot_key TEXT NOT NULL UNIQUE,
+      source_system TEXT NOT NULL DEFAULT 'terminal',
+      schema_version TEXT NOT NULL DEFAULT '1.0',
+      algorithm_version TEXT NOT NULL DEFAULT '1.0.0',
+      source_digest TEXT NOT NULL,
+      date_start TEXT,
+      date_end TEXT,
+      wallet_count INTEGER NOT NULL DEFAULT 0,
+      signal_count INTEGER NOT NULL DEFAULT 0,
+      history_count INTEGER NOT NULL DEFAULT 0,
+      missing_availability_count INTEGER NOT NULL DEFAULT 0,
+      has_unknown_availability INTEGER NOT NULL DEFAULT 0,
+      gap_metadata_json TEXT NOT NULL DEFAULT '{}',
+      payload_json TEXT NOT NULL,
+      owner_user_id INTEGER,
+      imported_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_sm_snapshots_owner ON smart_money_snapshots(owner_user_id, imported_at DESC);
+
+    CREATE TABLE IF NOT EXISTS research_jobs (
+      id TEXT PRIMARY KEY,
+      owner_user_id INTEGER,
+      type TEXT NOT NULL,
+      label TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'queued',
+      progress_pct INTEGER NOT NULL DEFAULT 0,
+      cancel_requested INTEGER NOT NULL DEFAULT 0,
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      worker_id TEXT,
+      heartbeat_at TEXT,
+      lease_expires_at TEXT,
+      idempotency_key TEXT,
+      input_ref_json TEXT NOT NULL DEFAULT '{}',
+      result_ref_json TEXT,
+      error_json TEXT,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      finished_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_research_jobs_status ON research_jobs(status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_research_jobs_owner ON research_jobs(owner_user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_research_jobs_lease ON research_jobs(status, lease_expires_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_research_jobs_idemp
+      ON research_jobs(owner_user_id, idempotency_key)
+      WHERE idempotency_key IS NOT NULL;
   `);
 
   // Safe idempotent column migrations for existing local SQLite databases
-  const settingsCols = (db.prepare(`PRAGMA table_info(settings)`).all() as Array<{ name: string }>).map((c) => c.name);
-  if (!settingsCols.includes('webhook_url')) {
-    db.exec(`ALTER TABLE settings ADD COLUMN webhook_url TEXT NOT NULL DEFAULT ''`);
+  const ensureColumn = (table: string, col: string, ddl: string) => {
+    const cols = (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name);
+    if (!cols.includes(col)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+    }
+  };
+
+  ensureColumn('settings', 'webhook_url', `TEXT NOT NULL DEFAULT ''`);
+  ensureColumn('settings', 'webhook_enabled', `INTEGER NOT NULL DEFAULT 0`);
+  ensureColumn('settings', 'earnings_blackout_days', `INTEGER NOT NULL DEFAULT 5`);
+
+  // S01 additive object-level ownership columns (NULL = shared/seeded workspace record)
+  for (const tbl of [
+    'strategies',
+    'backtest_runs',
+    'optimization_runs',
+    'validation_runs',
+    'journal_trades',
+    'paper_orders',
+    'ai_threads',
+    'datasets',
+  ]) {
+    ensureColumn(tbl, 'owner_user_id', 'INTEGER');
   }
-  if (!settingsCols.includes('webhook_enabled')) {
-    db.exec(`ALTER TABLE settings ADD COLUMN webhook_enabled INTEGER NOT NULL DEFAULT 0`);
+
+  // S02 additive market data provenance & quarantine columns
+  ensureColumn('datasets', 'provenance_class', `TEXT NOT NULL DEFAULT 'UNKNOWN'`);
+  ensureColumn('datasets', 'retrieved_at', `TEXT`);
+  ensureColumn('datasets', 'content_digest', `TEXT`);
+  ensureColumn('datasets', 'transform_version', `TEXT NOT NULL DEFAULT '1.0'`);
+  ensureColumn('datasets', 'is_quarantined', `INTEGER NOT NULL DEFAULT 0`);
+  ensureColumn('datasets', 'session_scope', `TEXT NOT NULL DEFAULT 'regular'`);
+  ensureColumn('datasets', 'source_artifact', `TEXT NOT NULL DEFAULT ''`);
+
+  for (const tbl of ['backtest_runs', 'optimization_runs', 'validation_runs']) {
+    ensureColumn(tbl, 'provenance_class', `TEXT NOT NULL DEFAULT 'UNKNOWN'`);
+    ensureColumn(tbl, 'is_demo_run', `INTEGER NOT NULL DEFAULT 0`);
+    ensureColumn(tbl, 'provenance_warning', `TEXT NOT NULL DEFAULT ''`);
   }
-  if (!settingsCols.includes('earnings_blackout_days')) {
-    db.exec(`ALTER TABLE settings ADD COLUMN earnings_blackout_days INTEGER NOT NULL DEFAULT 5`);
+
+  // S05 additive Smart Money point-in-time & revision columns (legacy available_at stays NULL)
+  for (const tbl of ['smart_money_wallets', 'smart_money_signals', 'smart_money_history']) {
+    ensureColumn(tbl, 'available_at', `TEXT`);
+    ensureColumn(tbl, 'revision', `INTEGER NOT NULL DEFAULT 1`);
+    ensureColumn(tbl, 'owner_user_id', `INTEGER`);
   }
+
+  // S04 additive AI draft provenance columns (no private CoT or credentials stored)
+  ensureColumn('ai_messages', 'prompt_version', `TEXT`);
+  ensureColumn('ai_messages', 'gateway_request_id', `TEXT`);
 }
 
 let seeded = false;
@@ -474,13 +564,24 @@ export function writeAuditLog(actor: string, action: string, resource: string, d
   ).run(actor, action, resource, JSON.stringify(details));
 }
 
+export interface StorePriceBarsProvenance {
+  provenanceClass?: ProvenanceClass;
+  retrievedAt?: string | null;
+  transformVersion?: string;
+  isQuarantined?: boolean;
+  sessionScope?: string;
+  sourceArtifact?: string;
+}
+
 export function storePriceBars(
   symbol: string,
   timeframe: Timeframe,
   adjustment: AdjustmentType,
   bars: OHLCVBar[],
-  provider: string
-): void {
+  provider: string,
+  ownerUserId: number | null = null,
+  provenance: StorePriceBarsProvenance = {}
+): { contentDigest: string; provenanceClass: ProvenanceClass; retrievedAt: string } {
   const upper = symbol.toUpperCase();
   const insertBar = db.prepare(`
     INSERT OR REPLACE INTO price_bars (symbol, timeframe, adjustment, timestamp, open, high, low, close, volume)
@@ -494,10 +595,31 @@ export function storePriceBars(
   });
   tx(bars);
 
+  const lowerProv = provider.toLowerCase();
+  const resolvedClass: ProvenanceClass =
+    provenance.provenanceClass ??
+    (lowerProv.includes('synthetic') || lowerProv.includes('seed') || lowerProv.includes('demo')
+      ? 'SYNTHETIC'
+      : 'UNKNOWN');
+  const isQuarantined =
+    provenance.isQuarantined !== undefined
+      ? provenance.isQuarantined
+      : resolvedClass !== 'REAL';
+  const retrievedAt = provenance.retrievedAt ?? new Date().toISOString();
+  const contentDigest = computeBarsContentDigest(bars);
+  const transformVersion = provenance.transformVersion ?? '1.0';
+  const sessionScope = provenance.sessionScope ?? (isCryptoSymbol(upper) ? '24x7' : 'regular');
+  const sourceArtifact = provenance.sourceArtifact ?? provider;
+
   const report = validateOHLCVBars(upper, timeframe, adjustment, bars);
   db.prepare(`
-    INSERT INTO datasets (symbol, timeframe, adjustment, provider, start_date, end_date, bar_count, missing_bars, duplicate_bars, warnings_json, last_updated)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+    INSERT INTO datasets (
+      symbol, timeframe, adjustment, provider, start_date, end_date, bar_count,
+      missing_bars, duplicate_bars, warnings_json, owner_user_id,
+      provenance_class, retrieved_at, content_digest, transform_version,
+      is_quarantined, session_scope, source_artifact, last_updated
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
     ON CONFLICT(symbol, timeframe, adjustment) DO UPDATE SET
       provider = excluded.provider,
       start_date = excluded.start_date,
@@ -506,6 +628,14 @@ export function storePriceBars(
       missing_bars = excluded.missing_bars,
       duplicate_bars = excluded.duplicate_bars,
       warnings_json = excluded.warnings_json,
+      owner_user_id = COALESCE(excluded.owner_user_id, datasets.owner_user_id),
+      provenance_class = excluded.provenance_class,
+      retrieved_at = excluded.retrieved_at,
+      content_digest = excluded.content_digest,
+      transform_version = excluded.transform_version,
+      is_quarantined = excluded.is_quarantined,
+      session_scope = excluded.session_scope,
+      source_artifact = excluded.source_artifact,
       last_updated = datetime('now')
   `).run(
     upper,
@@ -517,8 +647,17 @@ export function storePriceBars(
     report.barCount,
     report.missingBars,
     report.duplicateBars,
-    JSON.stringify(report.warnings)
+    JSON.stringify(report.warnings),
+    ownerUserId,
+    resolvedClass,
+    retrievedAt,
+    contentDigest,
+    transformVersion,
+    isQuarantined ? 1 : 0,
+    sessionScope,
+    sourceArtifact
   );
+  return { contentDigest, provenanceClass: resolvedClass, retrievedAt };
 }
 
 export function loadPriceBars(
@@ -526,7 +665,8 @@ export function loadPriceBars(
   timeframe: Timeframe = '1d',
   adjustment: AdjustmentType = 'forward',
   startDate?: string,
-  endDate?: string
+  endDate?: string,
+  options: { allowDemoGenerate?: boolean } = {}
 ): OHLCVBar[] {
   const upper = symbol.toUpperCase();
   let sql = `SELECT timestamp, open, high, low, close, volume FROM price_bars WHERE symbol = ? AND timeframe = ? AND adjustment = ?`;
@@ -542,10 +682,14 @@ export function loadPriceBars(
   sql += ` ORDER BY timestamp ASC`;
 
   let rows = db.prepare(sql).all(...params) as OHLCVBar[];
-  if (rows.length === 0) {
-    // Auto-populate deterministic local cache for requested timeframe/adjustment
+  if (rows.length === 0 && options.allowDemoGenerate) {
+    // Only populate synthetic demo bars when caller explicitly opts into demo generation
     const generated = generateHistoricalBars(upper, timeframe, '2019-01-02', '2026-12-01', adjustment);
-    storePriceBars(upper, timeframe, adjustment, generated, 'Local Cache (Moomoo Ready)');
+    storePriceBars(upper, timeframe, adjustment, generated, 'SYNTHETIC (generated demo data)', null, {
+      provenanceClass: 'SYNTHETIC',
+      isQuarantined: true,
+      sourceArtifact: 'marketDataGenerator:explicit_demo',
+    });
     rows = db.prepare(sql).all(...params) as OHLCVBar[];
   }
   return rows;
@@ -570,7 +714,11 @@ function seedInitialData(): void {
     for (const s of defaults) {
       ins.run(s.symbol, s.name, s.asset_class, s.leverage);
       const bars = generateHistoricalBars(s.symbol, '1d', '2019-01-02', '2026-12-01', 'forward');
-      storePriceBars(s.symbol, '1d', 'forward', bars, 'Moomoo Cache (Seed)');
+      storePriceBars(s.symbol, '1d', 'forward', bars, 'SYNTHETIC (seeded demo data)', null, {
+        provenanceClass: 'SYNTHETIC',
+        isQuarantined: true,
+        sourceArtifact: 'seedInitialData',
+      });
     }
 
     db.prepare(
@@ -639,11 +787,19 @@ function seedInitialData(): void {
     }
     if (!hasEnoughBars(sym, '1d')) {
       const bars = generateHistoricalBars(sym, '1d', '2019-01-02', '2026-12-01', 'forward');
-      storePriceBars(sym, '1d', 'forward', bars, isCryptoSymbol(sym) ? 'Crypto 24/7 Cache (Seed)' : 'Moomoo Cache (Seed)');
+      storePriceBars(sym, '1d', 'forward', bars, 'SYNTHETIC (seeded demo data)', null, {
+        provenanceClass: 'SYNTHETIC',
+        isQuarantined: true,
+        sourceArtifact: 'seedInitialData',
+      });
     }
     if (tf !== '1d' && !hasEnoughBars(sym, tf)) {
       const bars = generateHistoricalBars(sym, tf, '2019-01-02', '2026-12-01', 'forward');
-      storePriceBars(sym, tf, 'forward', bars, isCryptoSymbol(sym) ? 'Crypto 24/7 Cache (Seed)' : 'Moomoo Cache (Seed)');
+      storePriceBars(sym, tf, 'forward', bars, 'SYNTHETIC (seeded demo data)', null, {
+        provenanceClass: 'SYNTHETIC',
+        isQuarantined: true,
+        sourceArtifact: 'seedInitialData',
+      });
     }
   };
 
@@ -686,8 +842,9 @@ function seedInitialData(): void {
         `INSERT INTO backtest_runs (
            strategy_id, strategy_version_id, symbols_json, start_date, end_date,
            initial_capital, commission_per_share, slippage_bps, same_bar_resolution,
-           seed, reproducibility_hash, spec_yaml_snapshot, metrics_json, result_json
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           seed, reproducibility_hash, spec_yaml_snapshot, metrics_json, result_json,
+           provenance_class, is_demo_run, provenance_warning
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SYNTHETIC', 1, ?)`
       )
       .run(
         strategyId,
@@ -703,7 +860,8 @@ function seedInitialData(): void {
         bt.reproducibilityHash,
         specYaml,
         JSON.stringify(bt.metrics),
-        JSON.stringify(bt)
+        JSON.stringify(bt),
+        'Seeded demo run using SYNTHETIC market bars. Re-run on REAL market data before live research decisions.'
       );
 
     const btId = Number(btRun.lastInsertRowid);

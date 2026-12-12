@@ -15,8 +15,10 @@ import {
   Calendar,
   RefreshCw,
   X,
+  ExternalLink,
 } from 'lucide-react';
 import { apiFetch, fmtCurrency, fmtPct, fmtPrice, fmtQty, fmtSignedCurrency } from '../lib/api';
+import { buildTerminalWorkspaceUrl, getConfiguredTerminalWebUrl } from '../lib/researchRouting';
 import { SingleSymbolPicker, type TrackedSymbolItem } from '../components/SymbolSelector';
 import { floorQty, isCryptoSymbol, roundPrice } from '../quant/cryptoUtils';
 
@@ -89,13 +91,25 @@ interface CorrelationResponse {
 
 interface ScannerPageProps {
   initialTab?: 'scanner' | 'blotter' | 'correlation';
+  terminalWebUrl?: string | null;
+  onChangeTab?: (tab: 'scanner' | 'blotter' | 'correlation') => void;
   onOpenSymbolChart?: (symbol: string) => void;
   onNavigateJournal?: () => void;
 }
 
-export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }: ScannerPageProps) {
+export function ScannerPage({
+  initialTab,
+  terminalWebUrl,
+  onChangeTab,
+  onOpenSymbolChart,
+  onNavigateJournal,
+}: ScannerPageProps) {
   const qc = useQueryClient();
-  const [activeTab, setActiveTab] = useState<'scanner' | 'blotter' | 'correlation'>(initialTab || 'scanner');
+  const [activeTab, setActiveTab] = useState<'scanner' | 'blotter' | 'correlation'>(initialTab || 'blotter');
+  const terminalScreenerUrl = buildTerminalWorkspaceUrl(getConfiguredTerminalWebUrl(terminalWebUrl), {
+    view: 'screener',
+    returnTo: '/research/blotter',
+  });
   const [signalFilter, setSignalFilter] = useState<'ALL' | 'ACTIONABLE' | 'ENTRY' | 'EXIT'>('ACTIONABLE');
   const [strategyFilter, setStrategyFilter] = useState<number | 'ALL'>('ALL');
   const [hideEarningsBlackout, setHideEarningsBlackout] = useState(false);
@@ -118,6 +132,10 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
   useEffect(() => {
     if (initialTab) setActiveTab(initialTab);
   }, [initialTab]);
+
+  useEffect(() => {
+    onChangeTab?.(activeTab);
+  }, [activeTab]);
 
   // Manual paper position staging form
   const [showStageForm, setShowStageForm] = useState(false);
@@ -416,14 +434,25 @@ export function ScannerPage({ initialTab, onOpenSymbolChart, onNavigateJournal }
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-slate-50">
-            Signal Scanner & Paper Blotter
+            Paper Research Blotter &amp; Screening
           </h1>
           <p className="mt-1 text-sm text-slate-400">
-            Screen tracked symbols against your strategy rules, manage forward paper trades, and inspect portfolio correlation risk.
+            Live market screening now lives in Terminal. Manage forward paper simulations, correlation risk, and saved strategy checks here.
           </p>
         </div>
 
         <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 shrink-0">
+          {terminalScreenerUrl && (
+            <a
+              href={terminalScreenerUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="h-9 px-3 inline-flex items-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs font-medium whitespace-nowrap"
+            >
+              <span>Live Screener in Terminal</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
           <button
             type="button"
             disabled={scanMutation.isPending}

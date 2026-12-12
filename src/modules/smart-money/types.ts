@@ -261,6 +261,9 @@ export interface WatchedWalletRecord {
   provider: string;
   lastCheckedAt: string | null;
   explorerUrl: string;
+  availableAt?: string | null;
+  revision?: number;
+  ownerUserId?: number | null;
 }
 
 export interface DetectedLiveSignal {
@@ -283,6 +286,9 @@ export interface DetectedLiveSignal {
   rationale: string;
   txHash: string;
   detectedAt: string;
+  availableAt?: string | null;
+  revision?: number;
+  ownerUserId?: number | null;
 }
 
 export interface SavedLiveSignal extends DetectedLiveSignal {
@@ -297,6 +303,14 @@ export interface SmartMoneyHistoryPoint {
   takerBuyPct: number | null;
   stablecoinSupplyUsd: number | null;
   stablecoin7dFlowUsd: number | null;
+  availableAt?: string | null;
+  revision?: number;
+  ownerUserId?: number | null;
+}
+
+export interface SmartMoneyHistoryRecord extends SmartMoneyHistoryPoint {
+  symbol: string;
+  source?: string;
 }
 
 export interface WalletHistoricalEvent {
@@ -444,6 +458,7 @@ export interface CreateWalletInput {
   address: string;
   category: WalletCategory;
   notes: string;
+  ownerUserId?: number | null;
 }
 
 export interface UpdateWalletInput {
@@ -469,4 +484,5 @@ export interface SmartMoneyStorageAdapter {
 
   loadHistory(symbol: string): Promise<SmartMoneyHistoryPoint[]> | SmartMoneyHistoryPoint[];
   upsertHistory(symbol: string, points: SmartMoneyHistoryPoint[], sourceLabel: string): Promise<void> | void;
+  listAllHistory?(symbol?: string, limit?: number): Promise<SmartMoneyHistoryRecord[]> | SmartMoneyHistoryRecord[];
 }

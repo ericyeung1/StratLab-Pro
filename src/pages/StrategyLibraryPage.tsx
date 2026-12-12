@@ -210,10 +210,12 @@ const STATUS_FILTERS: Array<'All' | StrategyStatus> = [
 
 export function StrategyLibraryPage({
   initialStrategyId,
+  onSelectStrategy,
   onNavigate,
   onOpenAiDrawer,
 }: {
   initialStrategyId?: number | null;
+  onSelectStrategy?: (strategyId: number | null) => void;
   onNavigate: (page: PageId) => void;
   onOpenAiDrawer: () => void;
 }) {
@@ -235,6 +237,12 @@ export function StrategyLibraryPage({
       setDiffVersionId(null);
     }
   }, [initialStrategyId]);
+
+  useEffect(() => {
+    if (selectedId != null) {
+      onSelectStrategy?.(selectedId);
+    }
+  }, [selectedId]);
 
   const strategiesQuery = useQuery({
     queryKey: ['strategies'],

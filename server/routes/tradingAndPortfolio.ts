@@ -4,6 +4,7 @@ import { db, loadPriceBars, writeAuditLog } from '../db.ts';
 import { getProviderStatuses } from '../aiService.ts';
 import { getMoomooStatus } from '../moomooService.ts';
 import { canReadOwned, canWriteOwned, rateLimit, requireAuth, type AuthedRequest } from '../middleware/auth.ts';
+import { evaluateDatasetProvenance } from '../services/provenanceGate.ts';
 import { syncAndEnrichOpenPaperOrders } from '../services/paperMarkService.ts';
 import { floorQty, isCryptoSymbol, isCryptoUniverse, roundPrice } from '../../src/quant/cryptoUtils.ts';
 import { computeAllIndicators, computeLatestRsRating, computeSMA } from '../../src/quant/indicators.ts';
@@ -536,19 +537,19 @@ export function createTradingAndPortfolioRouter(): express.Router {
       parsed.data.strategyIds?.length
         ? db
             .prepare(
-              `SELECT s.id, s.name, s.status, s.universe_json,
+              `SELECT s.id, s.name, s.status, s.universe_json, s.owner_user_id,
                       (SELECT spec_yaml FROM strategy_versions v WHERE v.strategy_id = s.id ORDER BY version_number DESC LIMIT 1) as latest_yaml
                FROM strategies s WHERE s.is_archived = 0 AND s.id IN (${parsed.data.strategyIds.map(() => '?').join(',')})`
             )
             .all(...parsed.data.strategyIds)
         : db
             .prepare(
-              `SELECT s.id, s.name, s.status, s.universe_json,
+              `SELECT s.id, s.name, s.status, s.universe_json, s.owner_user_id,
                       (SELECT spec_yaml FROM strategy_versions v WHERE v.strategy_id = s.id ORDER BY version_number DESC LIMIT 1) as latest_yaml
                FROM strategies s WHERE s.is_archived = 0 ORDER BY s.updated_at DESC`
             )
             .all()
-    ) as Array<{ id: number; name: string; status: string; universe_json: string; latest_yaml: string }>;
+    ).filter((s: any) => canReadOwned(req.user, s.owner_user_id)) as Array<{ id: number; name: string; status: string; universe_json: string; owner_user_id: number | null; latest_yaml: string }>;
 
     const symbolRows = db
       .prepare(`SELECT symbol, name, asset_class, leverage_factor FROM symbols WHERE is_deleted = 0 ORDER BY symbol ASC`)
@@ -976,13 +977,13 @@ export function createTradingAndPortfolioRouter(): express.Router {
     for (const alloc of d.allocations) {
       const st = db
         .prepare(
-          `SELECT s.id, s.name, sv.spec_yaml
+          `SELECT s.id, s.name, s.owner_user_id, sv.spec_yaml
            FROM strategies s
            JOIN strategy_versions sv ON sv.strategy_id = s.id AND sv.version_number = s.current_version
            WHERE s.id = ?`
         )
-        .get(alloc.strategyId) as { id: number; name: string; spec_yaml: string } | undefined;
-      if (!st) continue;
+        .get(alloc.strategyId) as { id: number; name: string; owner_user_id: number | null; spec_yaml: string } | undefined;
+      if (!st || !canReadOwned(req.user, st.owner_user_id)) continue;
       const specRes = parseAndValidateStrategy(st.spec_yaml);
       if (!specRes.valid || !specRes.spec) continue;
       const syms = alloc.symbols && alloc.symbols.length > 0 ? alloc.symbols : specRes.spec.universe;
@@ -1002,6 +1003,11 @@ export function createTradingAndPortfolioRouter(): express.Router {
     }
 
     const allSelectedSyms = Array.from(allSyms);
+    const provGate = evaluateDatasetProvenance(allSelectedSyms, '1d', 'forward', Boolean((d as any).allowDemoData));
+    if (!provGate.ok) {
+      res.status(400).json({ error: provGate.error });
+      return;
+    }
     const benchSym = isCryptoUniverse(allSelectedSyms) ? 'BTC-USD' : 'SPY';
     allSyms.add(benchSym);
 
@@ -1265,6 +1271,12 @@ export function createTradingAndPortfolioRouter(): express.Router {
           symbol: string;
         }>
       ).map((r) => r.symbol);
+    }
+
+    const provGate = evaluateDatasetProvenance(symbols, '1d', 'forward', String(req.query.allowDemoData || '') === '1');
+    if (!provGate.ok) {
+      res.status(400).json({ error: provGate.error });
+      return;
     }
 
     const returnMaps = new Map<string, Map<string, number>>();

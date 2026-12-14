@@ -57,7 +57,7 @@ function readInitialRoute() {
   return parseWorkspaceUrl(window.location.pathname, window.location.search, window.location.hash);
 }
 
-function MainApp({ terminalWebUrl }: { terminalWebUrl: string | null }) {
+function MainApp({ terminalWebUrl, ecosystemShellUrl }: { terminalWebUrl: string | null; ecosystemShellUrl: string | null }) {
   const initialRoute = useRef(readInitialRoute()).current;
 
   const [activePage, setActivePage] = useState<PageId>(initialRoute.page);
@@ -195,6 +195,7 @@ function MainApp({ terminalWebUrl }: { terminalWebUrl: string | null }) {
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         onOpenHelp={() => setHelpDrawerOpen(true)}
         onStartTour={() => goToTourStep(0)}
+        ecosystemShellUrl={ecosystemShellUrl}
       >
         <ErrorBoundary
           resetKey={activePage}
@@ -315,6 +316,7 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [terminalWebUrl, setTerminalWebUrl] = useState<string | null>(() => getConfiguredTerminalWebUrl());
+  const [ecosystemShellUrl, setEcosystemShellUrl] = useState<string | null>(null);
   const [authStatus, setAuthStatus] = useState<{
     hasUsers: boolean;
     singleUserMode: boolean;
@@ -331,11 +333,22 @@ export default function App() {
             singleUserMode: boolean;
             localNoAuth?: boolean;
           }>('/api/auth/status'),
-          apiFetch<{ terminalWebUrl?: string | null }>('/api/capabilities').catch(() => null),
+          apiFetch<{ terminalWebUrl?: string | null; ecosystemShellUrl?: string | null }>('/api/capabilities').catch(() => null),
         ]);
         if (!active) return;
         if (caps?.terminalWebUrl) {
           setTerminalWebUrl(getConfiguredTerminalWebUrl(caps.terminalWebUrl));
+        }
+        if (caps?.ecosystemShellUrl) {
+          const cleanShell = caps.ecosystemShellUrl.replace(/\/+$/, '');
+          setEcosystemShellUrl(cleanShell);
+          if (!document.querySelector('script[data-eco-switcher]')) {
+            const s = document.createElement('script');
+            s.type = 'module';
+            s.src = `${cleanShell}/eco/app-switcher.js`;
+            s.setAttribute('data-eco-switcher', '1');
+            document.head.appendChild(s);
+          }
         }
         setAuthStatus({
           hasUsers: Boolean(st.hasUsers),
@@ -396,7 +409,7 @@ export default function App() {
 
   return (
     <QueryClientProvider client={queryClient}>
-      <MainApp terminalWebUrl={terminalWebUrl} />
+      <MainApp terminalWebUrl={terminalWebUrl} ecosystemShellUrl={ecosystemShellUrl} />
     </QueryClientProvider>
   );
 }

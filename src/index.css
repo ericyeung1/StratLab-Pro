@@ -71,3 +71,16 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #334155;
 }
+
+:root {
+  --eco-bg: #0b0e14;
+  --eco-surface: #131722;
+  --eco-border: #2a2e39;
+  --eco-text: #d1d4dc;
+  --eco-muted: #787b86;
+  --eco-accent: #2962ff;
+  --eco-up: #26a69a;
+  --eco-down: #ef5350;
+  --eco-radius: 8px;
+  --eco-font: Inter, system-ui, sans-serif;
+}

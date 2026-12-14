@@ -109,9 +109,11 @@ export function OptimizationPage() {
   const saveCandidateMutation = useMutation({
     mutationFn: (cell: OptimizationCell) => {
       const baseYaml = activeStrategy?.latest_yaml || '';
+      const xKey = cell.paramXName.split('.').pop() || cell.paramXName;
+      const yKey = cell.paramYName.split('.').pop() || cell.paramYName;
       const updatedYaml = baseYaml
-        .replace(new RegExp(`(${cell.paramXName}:\\s*)([0-9.]+)`), `$1${cell.paramXValue}`)
-        .replace(new RegExp(`(${cell.paramYName}:\\s*)([0-9.]+)`), `$1${cell.paramYValue}`);
+        .replace(new RegExp(`(\\b${xKey}:\\s*)([0-9.]+)`), `$1${cell.paramXValue}`)
+        .replace(new RegExp(`(\\b${yKey}:\\s*)([0-9.]+)`), `$1${cell.paramYValue}`);
       return apiFetch<{ versionNumber: number }>(`/api/strategies/${activeStrategy?.id ?? strategyId}/versions`, {
         method: 'POST',
         body: JSON.stringify({

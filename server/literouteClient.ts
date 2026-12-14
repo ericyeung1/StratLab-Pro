@@ -140,7 +140,7 @@ export async function callLiterouteCompletion(
   const timeoutRaw = Number(process.env.LITEROUTE_TIMEOUT_MS ?? 30_000);
   const timeoutMs = Number.isFinite(timeoutRaw) ? Math.max(1000, Math.min(90_000, timeoutRaw)) : 30_000;
   const maxTokens = Math.max(64, Math.min(4096, Math.round(input.maxTokens ?? 2048)));
-  const requestId = `sl_${crypto.randomUUID()}`;
+  const requestId = crypto.randomUUID();
 
   const controller = new AbortController();
   const onExternalAbort = () => controller.abort();
@@ -155,17 +155,17 @@ export async function callLiterouteCompletion(
   try {
     let res: Response;
     try {
+      const headers = {
+        'Content-Type': 'application/json',
+        Accept: input.stream ? 'text/event-stream' : 'application/json',
+        Authorization: `Bearer ${serviceKey}`,
+        'X-App-User-Id': (input.userAttribution as any).externalSubject || String(input.userAttribution.id),
+        'X-Request-Id': requestId,
+      };
       res = await fetch(`${baseUrl}/chat/completions`, {
         method: 'POST',
         signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: input.stream ? 'text/event-stream' : 'application/json',
-          Authorization: `Bearer ${serviceKey}`,
-          'X-App-Id': 'stratlab-pro',
-          'X-User-Subject': `user:${input.userAttribution.id}:${input.userAttribution.role}`,
-          'X-Request-Id': requestId,
-        },
+        headers,
         body: JSON.stringify({
           model: alias,
           temperature: Math.max(0, Math.min(1.5, input.temperature)),
@@ -174,6 +174,24 @@ export async function callLiterouteCompletion(
           messages: input.messages,
         }),
       });
+      if (res.status === 403 && (alias === 'strategy-drafter' || alias === 'fast-research')) {
+        const cloneText = await res.clone().text().catch(() => '');
+        if (cloneText.includes('alias_not_allowed')) {
+          console.warn(`[literoute] 403 alias_not_allowed for "${alias}"; retrying once with "research-assistant".`);
+          res = await fetch(`${baseUrl}/chat/completions`, {
+            method: 'POST',
+            signal: controller.signal,
+            headers,
+            body: JSON.stringify({
+              model: 'research-assistant',
+              temperature: Math.max(0, Math.min(1.5, input.temperature)),
+              max_tokens: maxTokens,
+              stream: Boolean(input.stream),
+              messages: input.messages,
+            }),
+          });
+        }
+      }
     } catch (err) {
       if (input.signal?.aborted) {
         throw new LiterouteError(499, 'REQUEST_CANCELLED', 'Client disconnected; upstream AI request aborted.', requestId);

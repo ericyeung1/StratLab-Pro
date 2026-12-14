@@ -7,15 +7,15 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN npm install --no-audit --no-fund && npm install -g tsx@4.21.0
 
 COPY . .
 RUN npm run build
 
 ENV NODE_ENV=production \
-    PORT=3000 \
+    PORT=8090 \
     DATA_DIR=/app/data
 
-EXPOSE 3000
+EXPOSE 8090
 
-CMD ["npx", "tsx", "server.ts"]
+CMD ["tsx", "server.ts"]

@@ -58,6 +58,7 @@ export async function apiFetch<T = any>(
   try {
     res = await fetch(`${API_BASE}${path}`, {
       ...fetchOptions,
+      credentials: fetchOptions.credentials ?? 'include',
       headers,
       signal: controller.signal,
     });

@@ -4,23 +4,40 @@ services:
     container_name: stratlab-pro
     restart: unless-stopped
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:8090:8090"
     env_file:
       - path: .env
         required: false
     environment:
       NODE_ENV: production
-      PORT: "3000"
+      PORT: "8090"
       DATA_DIR: /app/data
       LOCAL_NO_AUTH: "false"
     volumes:
       - stratlab-data:/app/data
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8090/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 40s
+
+  worker:
+    build: .
+    container_name: stratlab-pro-worker
+    restart: unless-stopped
+    command: ["npx", "tsx", "server/jobs/worker.ts"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      DATA_DIR: /app/data
+      LOCAL_NO_AUTH: "false"
+    volumes:
+      - stratlab-data:/app/data
+    depends_on:
+      - stratlab
 
 volumes:
   stratlab-data:

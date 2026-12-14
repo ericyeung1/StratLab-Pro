@@ -47,7 +47,7 @@ function resolveBindConfig(): { port: number; host: string } {
     );
   }
   return {
-    port: cliPort ?? safeEnvPort ?? 3000,
+    port: cliPort ?? safeEnvPort ?? 8090,
     host: explicitLocalNoAuth ? '127.0.0.1' : cliHost || '0.0.0.0',
   };
 }

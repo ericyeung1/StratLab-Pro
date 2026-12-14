@@ -29,6 +29,7 @@ export function initializeSchema(): void {
       password_hash TEXT NOT NULL,
       password_salt TEXT NOT NULL,
       role TEXT NOT NULL DEFAULT 'admin',
+      external_subject TEXT UNIQUE,
       is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -477,6 +478,8 @@ export function initializeSchema(): void {
       db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
     }
   };
+  ensureColumn('users', 'external_subject', 'TEXT');
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_external_subject ON users(external_subject) WHERE external_subject IS NOT NULL`);
 
   ensureColumn('settings', 'webhook_url', `TEXT NOT NULL DEFAULT ''`);
   ensureColumn('settings', 'webhook_enabled', `INTEGER NOT NULL DEFAULT 0`);

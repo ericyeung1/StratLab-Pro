@@ -16,6 +16,7 @@ import {
   createSqliteSmartMoneyStorage,
 } from '../src/modules/smart-money/index.ts';
 import { createAiAndAdminRouter } from './routes/aiAndAdmin.ts';
+import { createEcosystemRouter } from './routes/ecosystem.ts';
 import { createAuthRouter } from './routes/auth.ts';
 import { createMarketDataRouter } from './routes/marketData.ts';
 import { createResearchRouter } from './routes/research.ts';
@@ -123,6 +124,9 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
     const caps = getEffectiveCapabilities();
     res.status(dbOk ? 200 : 503).json({
       ok: dbOk,
+      service: 'stratlab',
+      version: '1.0.0',
+      contractVersion: '1.0.0',
       dbOk,
       uptimeSec: Math.floor(process.uptime()),
       liveTradingEnabled: caps.liveTradingEnabled,
@@ -132,7 +136,11 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   });
 
   app.get('/api/capabilities', (_req, res) => {
-    res.json(getEffectiveCapabilities());
+    res.json({
+      ...getEffectiveCapabilities(),
+      ecosystemShellUrl: process.env.ECOSYSTEM_SHELL_URL?.trim() || null,
+      terminalWebUrl: process.env.TERMINAL_WEB_URL?.trim() || process.env.TERMINAL_PUBLIC_URL?.trim() || null,
+    });
   });
 
   app.use('/api/auth', createAuthRouter({ rateLimit, requireAuth, resolveUser, issueSession }));
@@ -143,6 +151,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   app.use('/api/strategies', createStrategiesRouter());
   app.use('/api', createResearchRouter());
   app.use('/api', createAiAndAdminRouter());
+  app.use('/api', createEcosystemRouter());
 
   // PORTABLE CRYPTO & MEMECOIN SMART MONEY TRACKER MODULE
   const smartMoneyStorage = createSqliteSmartMoneyStorage(db);

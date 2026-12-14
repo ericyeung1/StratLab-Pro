@@ -10,11 +10,10 @@ import {
   requireAuth,
   type AuthedRequest,
 } from '../middleware/auth.ts';
-import { incrementMoomooQuota, parseOhlcvCsv } from '../moomooService.ts';
+import { csvCell, parseOhlcvCsv } from '../utils/csv.ts';
 import { fetchCryptoSpotBars } from '../cryptoService.ts';
 import { fetchYahooHistoricalBars } from '../yahooService.ts';
 import { completeJob, createJob, failJob } from '../services/jobService.ts';
-import { csvCell } from '../utils/csv.ts';
 import { getUtcDateString } from '../utils/clock.ts';
 import type { ProvenanceClass } from '../provenance.ts';
 import {
@@ -232,7 +231,7 @@ export function createMarketDataRouter(): express.Router {
       bars = generateHistoricalBars(symbol, timeframe as Timeframe, startDate, endDate, adjustment as AdjustmentType);
       providerLabel = 'SYNTHETIC (explicit demo fallback)';
       provenanceClass = 'SYNTHETIC';
-      if (provider === 'moomoo') incrementMoomooQuota(1);
+      // Moomoo quota tracking retired
     }
 
     const stored = storePriceBars(
@@ -288,7 +287,7 @@ export function createMarketDataRouter(): express.Router {
       return;
     }
 
-    const { bars, errors } = parseOhlcvCsv(parsed.data.csvText);
+    const { bars, errors, provenanceClass } = parseOhlcvCsv(parsed.data.csvText);
     if (bars.length === 0) {
       res.status(400).json({ error: errors[0] || 'No valid OHLCV rows found in CSV.', errors });
       return;
@@ -320,8 +319,8 @@ export function createMarketDataRouter(): express.Router {
       'CSVProvider',
       isAdminUser(req.user) ? null : req.user!.id,
       {
-        provenanceClass: 'REAL',
-        isQuarantined: false,
+        provenanceClass,
+        isQuarantined: provenanceClass !== 'REAL',
         retrievedAt: new Date().toISOString(),
         sourceArtifact: 'csv_upload',
       }

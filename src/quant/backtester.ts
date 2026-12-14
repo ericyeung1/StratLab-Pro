@@ -1064,6 +1064,17 @@ export function runBacktest(
           if (shouldExit) exitReason = 'Composite Exit';
         }
 
+        if (!shouldExit && spec.risk.trailing_stop_pct !== undefined) {
+          const trailTriggered =
+            pos.direction === 'long'
+              ? bar.close <= pos.peakPrice * (1 - spec.risk.trailing_stop_pct / 100)
+              : bar.close >= pos.troughPrice * (1 + spec.risk.trailing_stop_pct / 100);
+          if (trailTriggered) {
+            shouldExit = true;
+            exitReason = `Trailing Stop (${spec.risk.trailing_stop_pct}%)`;
+          }
+        }
+
         if (shouldExit) {
           pendingExits.set(sym, { reason: exitReason });
         }
@@ -1079,7 +1090,16 @@ export function runBacktest(
           entryAny.some((r) => evaluateRule(r, barIdx, sd.bars, sd.closes, sd.ind, sd.cache, undefined, marketCtx, sd.rsSeries));
 
         if (allOk && anyOk) {
-          const direction = spec.direction === 'short' ? 'short' : 'long';
+          const direction =
+            spec.direction === 'short'
+              ? 'short'
+              : spec.direction === 'both'
+                ? sd.ind.ema9[barIdx] !== null &&
+                  sd.ind.ema21[barIdx] !== null &&
+                  sd.ind.ema9[barIdx]! < sd.ind.ema21[barIdx]!
+                  ? 'short'
+                  : 'long'
+                : 'long';
           pendingEntries.set(sym, { direction, signalDate: date });
         }
       }

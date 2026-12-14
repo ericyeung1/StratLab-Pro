@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 
-type AIProviderId = 'omniroute' | 'gemini' | 'grok' | 'openrouter';
+type AIProviderId = 'literoute';
 
 interface ProviderMeta {
   id: AIProviderId;
@@ -72,8 +72,8 @@ export function AIAssistantPanel({
   activeContext,
 }: AIAssistantPanelProps) {
   const qc = useQueryClient();
-  const [provider, setProvider] = useState<AIProviderId>('omniroute');
-  const [model, setModel] = useState('auto');
+  const [provider, setProvider] = useState<AIProviderId>('literoute');
+  const [model, setModel] = useState('research-assistant');
   const [customModelMode, setCustomModelMode] = useState(false);
   const [customModelId, setCustomModelId] = useState('');
   const [temperature, setTemperature] = useState(0.3);
@@ -101,14 +101,13 @@ export function AIAssistantPanel({
 
   const providers = providersQuery.data?.providers ?? [];
   const selectedProviderMeta = providers.find((p) => p.id === provider);
-  const effectiveModel = provider === 'omniroute' && customModelMode && customModelId.trim() ? customModelId.trim() : model;
+  const effectiveModel = model;
 
   useEffect(() => {
-    if (customModelMode && provider === 'omniroute') return;
     if (selectedProviderMeta && !selectedProviderMeta.models.some((m) => m.id === model)) {
-      setModel(selectedProviderMeta.models[0]?.id || (provider === 'omniroute' ? 'auto' : 'gemini-4-hydrogen'));
+      setModel(selectedProviderMeta.models[0]?.id || 'research-assistant');
     }
-  }, [provider, selectedProviderMeta, model, customModelMode]);
+  }, [provider, selectedProviderMeta, model]);
 
   const sendMutation = useMutation({
     mutationFn: (payload: { message: string; forceDraft: boolean }) =>

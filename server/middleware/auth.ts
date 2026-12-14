@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { db, hashSessionToken } from '../db.ts';
+import { getEcosystemSsoMode, verifyEcoSessionToken } from '../services/ecosystemSso.ts';
 
 export interface AuthedRequest extends Request {
   user?: { id: number; username: string; role: string };
@@ -111,21 +112,62 @@ export function requireAdmin(req: AuthedRequest, res: Response, next: NextFuncti
 
 export function resolveUser(req: Request): { id: number; username: string; role: string } | null {
   const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) return null;
-  const rawToken = header.slice('Bearer '.length).trim();
-  if (!rawToken) return null;
-  const row = db
-    .prepare(
-      `SELECT s.expires_at, u.id as user_id, u.username, u.role
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ? AND u.is_active = 1`
-    )
-    .get(hashSessionToken(rawToken)) as
-    | { expires_at: string; user_id: number; username: string; role: string }
-    | undefined;
-  if (!row || new Date(row.expires_at).getTime() < Date.now()) return null;
-  return { id: row.user_id, username: row.username, role: row.role };
+  if (header && header.startsWith('Bearer ')) {
+    const rawToken = header.slice('Bearer '.length).trim();
+    if (rawToken) {
+      const row = db
+        .prepare(
+          `SELECT s.expires_at, u.id as user_id, u.username, u.role
+           FROM sessions s
+           JOIN users u ON u.id = s.user_id
+           WHERE s.token_hash = ? AND u.is_active = 1`
+        )
+        .get(hashSessionToken(rawToken)) as
+        | { expires_at: string; user_id: number; username: string; role: string }
+        | undefined;
+      if (row && new Date(row.expires_at).getTime() >= Date.now()) {
+        return { id: row.user_id, username: row.username, role: row.role };
+      }
+    }
+  }
+
+  if (getEcosystemSsoMode() !== 'off') {
+    const cookieHeader = String(req.headers.cookie || '');
+    const match = cookieHeader.match(/(?:^|;\s*)eco_session=([^;]+)/);
+    if (match) {
+      const verified = verifyEcoSessionToken(decodeURIComponent(match[1]));
+      if (verified.ok) {
+        const sub = verified.claims.sub;
+        const existing = db
+          .prepare(`SELECT id, username, role, is_active FROM users WHERE external_subject = ?`)
+          .get(sub) as { id: number; username: string; role: string; is_active: number } | undefined;
+        if (existing && existing.is_active === 1) {
+          return { id: existing.id, username: existing.username, role: existing.role };
+        }
+        if (verified.claims.roles?.includes('owner')) {
+          const unboundAdmin = db
+            .prepare(`SELECT id, username, role FROM users WHERE role = 'admin' AND is_active = 1 AND external_subject IS NULL ORDER BY id ASC LIMIT 1`)
+            .get() as { id: number; username: string; role: string } | undefined;
+          if (unboundAdmin) {
+            db.prepare(`UPDATE users SET external_subject = ? WHERE id = ?`).run(sub, unboundAdmin.id);
+            return unboundAdmin;
+          }
+        }
+        const role = verified.claims.roles?.includes('owner') ? 'admin' : 'researcher';
+        const salt = crypto.randomBytes(16).toString('hex');
+        const hash = crypto.scryptSync(crypto.randomBytes(32).toString('hex'), salt, 64).toString('hex');
+        const baseUsername = sub.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 32) || 'owner';
+        const conflict = db.prepare(`SELECT id FROM users WHERE username = ?`).get(baseUsername);
+        const finalUsername = conflict ? `${baseUsername}_${crypto.randomBytes(3).toString('hex')}` : baseUsername;
+        const inserted = db
+          .prepare(`INSERT INTO users (username, password_hash, password_salt, role, external_subject) VALUES (?, ?, ?, ?, ?)`)
+          .run(finalUsername, hash, salt, role, sub);
+        return { id: Number(inserted.lastInsertRowid), username: finalUsername, role };
+      }
+    }
+  }
+
+  return null;
 }
 
 export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {

@@ -65,6 +65,7 @@ interface AppShellProps {
   onOpenCommandPalette?: () => void;
   onOpenHelp?: () => void;
   onStartTour?: () => void;
+  ecosystemShellUrl?: string | null;
   children: React.ReactNode;
 }
 
@@ -75,6 +76,7 @@ export function AppShell({
   onOpenCommandPalette,
   onOpenHelp,
   onStartTour,
+  ecosystemShellUrl,
   children,
 }: AppShellProps) {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -198,6 +200,7 @@ export function AppShell({
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            {ecosystemShellUrl && React.createElement('eco-app-switcher', { current: 'stratlab' })}
             {onOpenCommandPalette && (
               <button
                 type="button"

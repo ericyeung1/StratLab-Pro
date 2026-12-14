@@ -264,9 +264,18 @@ export async function executeClaimedJob(
       const symbols: string[] = Array.isArray(input.symbols) ? input.symbols.map((s: any) => String(s).toUpperCase()) : [];
       const allowDemoData = Boolean(input.allowDemoData);
       const ver = db
-        .prepare(`SELECT * FROM strategy_versions WHERE strategy_id = ? ORDER BY version_number DESC LIMIT 1`)
+        .prepare(
+          `SELECT sv.*, s.owner_user_id as strategy_owner_id
+           FROM strategy_versions sv
+           JOIN strategies s ON s.id = sv.strategy_id
+           WHERE sv.strategy_id = ?
+           ORDER BY sv.version_number DESC LIMIT 1`
+        )
         .get(strategyId) as any;
       if (!ver) throw new Error('Strategy version not found.');
+      if (job.ownerUserId && ver.strategy_owner_id && ver.strategy_owner_id !== job.ownerUserId) {
+        throw new Error('Forbidden: strategy is not owned by job owner.');
+      }
       const parsedSpec = parseAndValidateStrategy(ver.spec_yaml);
       if (!parsedSpec.valid || !parsedSpec.spec) throw new Error('Stored strategy YAML is invalid.');
       const provGate = evaluateDatasetProvenance(symbols, parsedSpec.spec.timeframe, 'forward', allowDemoData);
@@ -366,9 +375,18 @@ export async function executeClaimedJob(
       const symbols: string[] = Array.isArray(input.symbols) ? input.symbols.map((s: any) => String(s).toUpperCase()) : [];
       const allowDemoData = Boolean(input.allowDemoData);
       const ver = db
-        .prepare(`SELECT * FROM strategy_versions WHERE strategy_id = ? ORDER BY version_number DESC LIMIT 1`)
+        .prepare(
+          `SELECT sv.*, s.owner_user_id as strategy_owner_id
+           FROM strategy_versions sv
+           JOIN strategies s ON s.id = sv.strategy_id
+           WHERE sv.strategy_id = ?
+           ORDER BY sv.version_number DESC LIMIT 1`
+        )
         .get(strategyId) as any;
       if (!ver) throw new Error('Strategy version not found.');
+      if (job.ownerUserId && ver.strategy_owner_id && ver.strategy_owner_id !== job.ownerUserId) {
+        throw new Error('Forbidden: strategy is not owned by job owner.');
+      }
       const parsedSpec = parseAndValidateStrategy(ver.spec_yaml);
       if (!parsedSpec.valid || !parsedSpec.spec) throw new Error('Stored strategy YAML is invalid.');
       const provGate = evaluateDatasetProvenance(symbols, parsedSpec.spec.timeframe, 'forward', allowDemoData);
@@ -438,8 +456,34 @@ export async function executeClaimedJob(
           provGate.isDemoRun ? 1 : 0,
           provGate.provenanceWarning
         );
+      const validationRunId = Number(ins.lastInsertRowid);
+      const insWin = db.prepare(`
+        INSERT INTO validation_windows (
+          validation_run_id, window_index, train_start, train_end, test_start, test_end,
+          is_return_pct, is_sharpe, oos_return_pct, oos_sharpe, oos_drawdown_pct, oos_trades
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      const txWin = db.transaction(() => {
+        for (const w of result.windows || []) {
+          insWin.run(
+            validationRunId,
+            w.windowIndex,
+            w.trainStart,
+            w.trainEnd,
+            w.testStart,
+            w.testEnd,
+            w.inSampleReturnPct,
+            w.inSampleSharpe,
+            w.outOfSampleReturnPct,
+            w.outOfSampleSharpe,
+            w.outOfSampleDrawdownPct,
+            w.outOfSampleTrades
+          );
+        }
+      });
+      txWin();
       publishJobResult(job.id, job.attemptCount, {
-        validationRunId: Number(ins.lastInsertRowid),
+        validationRunId,
         verdict: result.verdict,
       });
       return;

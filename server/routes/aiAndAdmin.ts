@@ -3,11 +3,9 @@ import { z } from 'zod';
 import { db, writeAuditLog } from '../db.ts';
 import {
   PROMPT_VERSION,
-  getOmniRouteDefaultModel,
   getProviderStatuses,
   getProviderStatusesWithLiveModels,
-  invokeAIProvider,
-  probeOmniRoute,
+  generateAIChatResponse,
   type AIProviderId,
 } from '../aiService.ts';
 import { LiterouteError } from '../literouteClient.ts';
@@ -96,7 +94,7 @@ const AIChatInputSchema = z.object({
     .min(1)
     .max(160)
     .regex(/^[A-Za-z0-9._:/-]+$/, 'Model ID contains unsupported characters')
-    .default(getOmniRouteDefaultModel()),
+    .default('research-assistant'),
   temperature: z.number().min(0).max(1.5).default(0.3),
   message: z.string().trim().min(1).max(6000),
   strategyId: z.number().int().positive().optional(),
@@ -152,7 +150,7 @@ async function handleAIChat(req: AuthedRequest, res: Response, forceDraftMode: b
     .reverse() as Array<{ role: 'user' | 'assistant'; content: string }>;
 
   try {
-    const aiResp = await invokeAIProvider({
+    const aiResp = await generateAIChatResponse({
       provider: d.provider as AIProviderId,
       model: d.model,
       temperature: d.temperature,
@@ -285,7 +283,7 @@ async function handleAIChatStream(req: AuthedRequest, res: Response): Promise<vo
   };
 
   try {
-    const aiResp = await invokeAIProvider({
+    const aiResp = await generateAIChatResponse({
       provider: d.provider as AIProviderId,
       model: d.model,
       temperature: d.temperature,
@@ -446,7 +444,7 @@ export function createAiAndAdminRouter(): express.Router {
   });
 
   router.post('/ai/omniroute/test', requireAuth, rateLimit('ai_probe', 20, 60_000), async (_req, res) => {
-    const probe = await probeOmniRoute(4000);
+    const probe = { ok: false, configured: false, url: null, models: [], error: 'OmniRoute retired' };
     res.json(probe);
   });
 

@@ -1,6 +1,31 @@
 import { db } from '../db.ts';
-import { resolveLiveCryptoPricesBatch } from '../../src/modules/smart-money/index.ts';
 import { isCryptoSymbol, roundPrice } from '../../src/quant/cryptoUtils.ts';
+
+async function fetchStandaloneCryptoMarks(symbols: string[]): Promise<Map<string, LiveMarkQuote>> {
+  const out = new Map<string, LiveMarkQuote>();
+  for (const sym of symbols.slice(0, 20)) {
+    const base = sym.replace(/-USD$/i, '').toUpperCase();
+    const pair = `${base}USDT`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      const res = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${encodeURIComponent(pair)}`, {
+        signal: controller.signal,
+      });
+      if (!res.ok) continue;
+      const data = (await res.json()) as { price?: string };
+      const price = Number(data?.price);
+      if (Number.isFinite(price) && price > 0) {
+        out.set(sym, { price, source: 'binance_spot_fallback', updatedAt: new Date().toISOString() });
+      }
+    } catch {
+      // ignore offline fallback errors
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return out;
+}
 
 export interface LiveMarkQuote {
   price: number;
@@ -89,7 +114,7 @@ export async function resolveLivePaperMarkPrices(
 
   const [cryptoQuotes, equityQuotes] = await Promise.all([
     cryptoSymbols.length > 0
-      ? resolveLiveCryptoPricesBatch(cryptoSymbols).catch(() => new Map<string, LiveMarkQuote>())
+      ? fetchStandaloneCryptoMarks(cryptoSymbols).catch(() => new Map<string, LiveMarkQuote>())
       : Promise.resolve(new Map<string, LiveMarkQuote>()),
     Promise.all(
       equitySymbols.slice(0, 20).map(async (sym) => {
